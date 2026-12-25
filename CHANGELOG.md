@@ -1,3 +1,22 @@
+Unreleased
+=============
+
+* Require curl 7.52 or newer. A failed upload is now reported even if a later file succeeds
+* Require encryption for `ftpes://` URLs instead of falling back to plain FTP
+* Hide the password from the process list and remove temporary files after an interrupt
+* Reject a deployed commit id that Git would read as an option
+* Stop pull, download and snapshot if a step fails, and return to the original branch after a failure
+* Keep an existing stash during pull with a translated Git
+* Fix `--branch=<name>`, `--key=<file>`, `--pubkey=<file>`, `--remote-root=<path>` and `--keychain <account>`
+* Fix `--no-verify`, `--no-post-hooks` and `--enable-post-errors`, which dropped the next argument
+* Let `--insecure` and `--disable-epsv` override the settings
+* Fix retrying the same commit with `--lock`
+* Fix special characters in file names and passwords, and spaces in names deleted over SFTP
+* Fix several submodules, spaces in submodule paths and running from a subdirectory
+* Upload files that replaced a symbolic link
+* Remove only the page of git-ftp in `make uninstall-man`
+* Prepare the upload of many files much faster
+
 Version 1.6.0-UNRELEASED
 =============
 

@@ -1617,6 +1617,22 @@ test_sftp_delete_command() {
 *rm "/www/git-ftp.lck"' "$(cat .git/commands)"
 }
 
+test_lock_allows_retry_of_same_commit() {
+	skip_without_local_server
+	echo 'new' > 'denied.txt'
+	git add .
+	git commit -m 'upload fails' -q
+	$GIT_FTP init -n --lock > /dev/null 2>&1
+	assertEquals 'first try' $ERROR_UPLOAD $?
+	$GIT_FTP init -n --lock > /dev/null 2>&1
+	assertEquals 'second try' $ERROR_UPLOAD $?
+
+	git rm -q denied.txt
+	git commit -m 'another commit' -q
+	$GIT_FTP init -n --lock > /dev/null 2>&1
+	assertEquals 'another commit' $ERROR_REMOTE_LOCKED $?
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

@@ -626,7 +626,7 @@ remote_lock() {
 
 	write_log "Remote locking $LCK_MESSAGE."
 	if [ $DRY_RUN -ne 1 ]; then
-		echo "${LOCAL_SHA1}\n${LCK_MESSAGE}" | upload_file - "$REMOTE_LCK_FILE"
+		printf '%s\n%s\n' "$LOCAL_SHA1" "$LCK_MESSAGE" | upload_file - "$REMOTE_LCK_FILE"
 		check_exit_status "Could not upload remote lock file." "$ERROR_UPLOAD"
 	fi
 }

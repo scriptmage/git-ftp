@@ -1546,6 +1546,24 @@ test_deployed_sha1_is_no_git_option() {
 	done
 }
 
+# A translated Git prints another message if there is nothing to stash.
+test_pull_keeps_old_stash_with_translated_git() {
+	skip_without lftp
+	stub_command git "
+		if [ \"\$1 \$2\" = 'stash -u' ] && [ \"\$LC_ALL\" != C ]; then
+			$(command -v git) \"\$@\" | sed 's/No local changes to save/Keine lokalen Aenderungen/'
+			exit
+		fi
+		exec $(command -v git) \"\$@\""
+	$GIT_FTP init -n
+	echo 'old work' > old.txt
+	git stash -u -q
+	with_stubs $GIT_FTP pull > /dev/null 2>&1
+	assertEquals 0 $?
+	assertFalse 'old stash was applied' "[ -e old.txt ]"
+	assertEquals 1 "$(git stash list | wc -l | tr -d ' ')"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

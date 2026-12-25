@@ -1315,7 +1315,12 @@ handle_fetch() {
 	git checkout $DEPLOYED_SHA1 2> /dev/null
 	# If .gitignore changes between commits, untracked file can remain.
 	# These files are preserved in a stash record.
-	local stash=$(git stash -u)
+	# The message is compared below and must not be translated.
+	local stash
+	if ! stash="$(LC_ALL=C git stash -u)"; then
+		git checkout "$CURRENT_BRANCH" 2> /dev/null
+		print_error_and_die "Could not stash untracked files. Exiting..." "$ERROR_GIT"
+	fi
 	remote_lock
 	fetch_remote
 	release_remote_lock

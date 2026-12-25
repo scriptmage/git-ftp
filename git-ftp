@@ -1211,11 +1211,13 @@ urlencode() {
 }
 
 set_insecure() {
+	[ $INSECURE -eq 1 ] && return
 	local config="$(get_config insecure)"
 	[ -n "$config" ] && INSECURE="$(boolean $config)"
 }
 
 set_curl_disable_epsv() {
+	[ $CURL_DISABLE_EPSV -eq 1 ] && return
 	local config="$(get_config disable-epsv)"
 	[ -n "$config" ] && CURL_DISABLE_EPSV="$(boolean $config)"
 }

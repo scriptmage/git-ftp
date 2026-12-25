@@ -1800,6 +1800,14 @@ test_keychain_option() {
 	assertEquals 'find-internet-password -a account -s keyhost -g' "$(cat .git/security)"
 }
 
+test_options_override_boolean_config() {
+	git config git-ftp.insecure 0
+	git config git-ftp.disable-epsv 0
+	out="$($GIT_FTP init -v --insecure --disable-epsv 2> /dev/null)"
+	assertTrue 'insecure' "echo \"$out\" | grep -q \"Insecure is '1'\""
+	assertTrue 'disable-epsv' "echo \"$out\" | grep -q \"Disable EPSV is '1'\""
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

@@ -1088,7 +1088,7 @@ set_remote_password() {
 	[ -z "$PASSWORD_COMMAND" ] && PASSWORD_COMMAND="$(get_config password-command)"
 	[ -z "$REMOTE_PASSWD" ] && [ -n "$PASSWORD_COMMAND" ] && REMOTE_PASSWD=$(bash -c "$PASSWORD_COMMAND")
 
-	KEYCHAIN_USER="$(get_config keychain)"
+	[ -z "$KEYCHAIN_USER" ] && KEYCHAIN_USER="$(get_config keychain)"
 	[ -z "$KEYCHAIN_USER" ] || USE_KEYCHAIN=1
 	[ -z "$REMOTE_PASSWD" ] && [ $USE_KEYCHAIN -eq 1 ] && get_keychain_password "$KEYCHAIN_USER"
 

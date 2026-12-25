@@ -1792,6 +1792,14 @@ test_options_with_value() {
 	assertRemoteFileMissing 'test 2.txt'
 }
 
+test_keychain_option() {
+	stub_command uname 'echo Darwin'
+	stub_command security "echo \"\$@\" > '$GIT_PROJECT_PATH/.git/security'; echo 'password: \"$GIT_FTP_PASSWD\"' >&2"
+	with_stubs $GIT_FTP_CMD init -n -u "$GIT_FTP_USER" -k account@keyhost "$GIT_FTP_URL"
+	assertEquals 0 $?
+	assertEquals 'find-internet-password -a account -s keyhost -g' "$(cat .git/security)"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

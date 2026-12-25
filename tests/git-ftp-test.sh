@@ -1230,7 +1230,7 @@ test_submodule_netrc() {
 	git commit -m 'initial submodule commit' -q
 	cd ..
 	git submodule -q add "/$submodule" > /dev/null
-	echo "machine localhost login $GIT_FTP_USER password $GIT_FTP_PASSWD" > .netrc
+	echo "machine $GIT_FTP_HOST login $GIT_FTP_USER password $GIT_FTP_PASSWD" > .netrc
 	chmod 600 .netrc
 	git add .
 	git commit -m 'adding submodule' -q
@@ -1482,14 +1482,27 @@ disabled_test_file_named_dash() {
 
 remote_file_exists() {
 	local file="$1"
-	$CURL "$CURL_URL/${file// /%20}" --head > /dev/null
+	$CURL "$CURL_URL/$(encode_spaces "$file")" --head > /dev/null
+}
+
+remote_content() {
+	$CURL -s "$CURL_URL/$(encode_spaces "$1")"
+}
+
+# Some tests need the faults or the command log of tests/ftpserver.py
+skip_without_local_server() {
+	[ -n "$GIT_FTP_SERVER_LOG" ] || startSkipping
+}
+
+encode_spaces() {
+	echo "$1" | sed 's/ /%20/g'
 }
 
 remote_file_equals() {
 	local file="$1"
 	local remote="$2"
 	[ -z "$remote" ] && remote="$file"
-	$CURL -s "$CURL_URL/${remote// /%20}" | diff - -- "$file" > /dev/null
+	$CURL -s "$CURL_URL/$(encode_spaces "$remote")" | diff - -- "$file" > /dev/null
 }
 
 assertRemoteFileExists() {

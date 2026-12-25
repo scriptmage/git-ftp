@@ -1765,6 +1765,19 @@ test_interrupt_removes_temporary_files() {
 	done
 }
 
+test_push_link_replaced_by_file() {
+	ln -s 'test 1.txt' page.txt
+	git add .
+	git commit -m 'link' -q
+	$GIT_FTP init -n
+	rm page.txt
+	echo 'a real file' > page.txt
+	git add .
+	git commit -m 'file' -q
+	$GIT_FTP push -n
+	assertEquals 'a real file' "$(remote_content page.txt)"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

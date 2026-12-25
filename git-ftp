@@ -74,6 +74,8 @@ TMP_GITFTP_INCLUDE=""
 declare -a CURL_ARGS
 GIT_SUBMODULES=""
 declare -i VERBOSE=0
+# Only -v prints the cached log, so it is needed until all options are read
+declare -i CACHE_LOG=1
 declare -i IGNORE_DEPLOYED=0
 declare -i DOWNLOAD_CHANGED_ONLY=0
 declare -i DRY_RUN=0
@@ -254,7 +256,8 @@ cache_git_submodules() {
 }
 
 is_submodule() {
-	echo "$GIT_SUBMODULES" | grep -Fxq -- "$1"
+	# Called for every file, so do not start a process
+	[[ $'\n'"$GIT_SUBMODULES"$'\n' == *$'\n'"$1"$'\n'* ]]
 }
 
 boolean() {
@@ -398,7 +401,7 @@ set_deployed_sha1_file() {
 write_log() {
 	if [ $VERBOSE -eq 1 ]; then
 		echo "$(date): $1"
-	else
+	elif [ $CACHE_LOG -eq 1 ]; then
 		if [ -n "$LOG_CACHE" ]; then
 			LOG_CACHE="$LOG_CACHE\n$(date): $1"
 		else
@@ -514,8 +517,10 @@ upload_file_buffered() {
 	ENC_DEST_FILE="${ENC_DEST_FILE//\?/%3F}"
 	ENC_DEST_FILE="${ENC_DEST_FILE//\"/%22}"
 	ENC_DEST_FILE="${ENC_DEST_FILE//\\/%5C}"
-	printf '%s\n' "-T \"./$(curl_config_escape "$SRC_FILE")\"
-url = \"$(remote_url "$ENC_DEST_FILE")\"" >> "$TMP_CURL_UPLOAD_FILE"
+	# Same as curl_config_escape and remote_url, but without a subshell per file
+	SRC_FILE="${SRC_FILE//\\/\\\\}"
+	printf '%s\n' "-T \"./${SRC_FILE//\"/\\\"}\"
+url = \"$REMOTE_BASE_URL/${REMOTE_PATH// /%20}$ENC_DEST_FILE\"" >> "$TMP_CURL_UPLOAD_FILE"
 }
 
 fire_upload_buffer() {
@@ -866,12 +871,15 @@ filter_file() {
 
 # Original implementation http://stackoverflow.com/a/27718468/3377535
 glob_filter() {
-	local patterns="$1"
+	local patterns=()
+	while IFS= read -r pattern; do
+		patterns+=("$pattern")
+	done < "$1"
 	while IFS= read -r -d '' filename; do
 		local hasmatch=0
-		while IFS= read -r pattern; do
+		for pattern in "${patterns[@]}"; do
 			case $filename in ($pattern) hasmatch=1; break ;; esac
-		done < "$patterns"
+		done
 		test $hasmatch = 1 || printf '%s\0' "$filename"
 	done
 }
@@ -1607,6 +1615,7 @@ check_lftp_available() {
 # Main
 # ------------------------------------------------------------
 main() {
+	CACHE_LOG=0
 	# Settings and paths are relative to the root of the repository.
 	# Only a snapshot creates a new one.
 	[ "$ACTION" = "snapshot" ] || check_is_git_project

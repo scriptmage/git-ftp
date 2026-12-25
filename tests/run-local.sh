@@ -7,6 +7,7 @@
 # Everything lives in one temporary directory: the server root, $HOME and the
 # Git configuration. The tests can not reach the settings of the user.
 # Every test runs in its own process and is stopped after TEST_TIMEOUT seconds.
+# TEST_JOBS tests run at the same time, each with its own repository.
 
 tests_dir="$(cd "$(dirname "$0")" && pwd)"
 limit="${TEST_TIMEOUT:-60}"
@@ -16,6 +17,10 @@ if [ $# -eq 0 ]; then
 	set -- "${tests[@]}"
 fi
 [ $# -gt 0 ] || { echo "No tests found" >&2; exit 1; }
+for name in "$@"; do
+	# shunit2 reports success for an unknown test
+	grep -q "^$name()" "$tests_dir/git-ftp-test.sh" || { echo "Unknown test: $name" >&2; exit 1; }
+done
 
 work="$(mktemp -d -t git-ftp-local-XXXXXX)" || exit 1
 mkdir "$work/root" "$work/root/pub" "$work/home" "$work/tmp" || exit 1
@@ -60,22 +65,28 @@ export GIT_FTP_USER=test
 export GIT_FTP_PASSWD=secret
 export GIT_FTP_SERVER_LOG="$work/commands.log"
 
-failed=()
-for name in "$@"; do
-	TEST_CASES="$name" timeout -k 5 "$limit" "$tests_dir/git-ftp-test.sh" > "$work/out" 2>&1 < /dev/null
+run_test() {
+	local name="$1" out status result
+	out="$(TEST_CASES="$name" timeout -k 5 "$limit" "$tests_dir/git-ftp-test.sh" 2>&1 < /dev/null)"
 	status=$?
-	if [ $status -eq 0 ] && grep -q '^Ran 1 test' "$work/out"; then
+	if [ $status -eq 0 ] && [[ $out == *"Ran 1 test"* ]]; then
+		touch "$work/passed/$name"
 		echo "ok      $name"
-		continue
+		return
 	fi
-	failed+=("$name")
+	result="FAILED "
 	if [ $status -eq 124 ] || [ $status -eq 137 ]; then
-		echo "TIMEOUT $name (after $limit seconds)"
-	else
-		echo "FAILED  $name"
+		result="TIMEOUT"
 	fi
-	sed 's/^/        /' "$work/out"
-done
+	printf '%s %s\n%s\n' "$result" "$name" "${out//$'\n'/$'\n'        }"
+}
+export -f run_test
+export work tests_dir limit
 
-echo "$# tests, ${#failed[@]} failed: ${failed[*]}"
-[ ${#failed[@]} -eq 0 ]
+mkdir "$work/passed"
+printf '%s\n' "$@" | xargs -P "${TEST_JOBS:-4}" -I '{}' bash -c 'run_test "$1"' _ '{}'
+
+# Counting the passed tests also catches tests that never ran
+passed="$(find "$work/passed" -type f | wc -l)"
+echo "$# tests, $passed passed"
+[ "$passed" -eq $# ]

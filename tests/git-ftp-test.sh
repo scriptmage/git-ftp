@@ -1470,6 +1470,19 @@ test_post_push_fail() {
 	assertEquals $ERROR_HOOK $rtrn
 }
 
+test_failed_upload_before_successful_one() {
+	skip_without_local_server
+	$GIT_FTP init -n
+	deployed="$(remote_content .git-ftp.log)"
+	echo 'new' > 'a denied file.txt'
+	echo 'new' > 'z last file.txt'
+	git add .
+	git commit -m 'two new files' -q
+	$GIT_FTP push > /dev/null 2>&1
+	assertEquals $ERROR_UPLOAD $?
+	assertEquals "$deployed" "$(remote_content .git-ftp.log)"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

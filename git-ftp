@@ -494,6 +494,8 @@ fire_upload_buffer() {
 	print_info "Uploading ..."
 	set_default_curl_options
 	CURL_ARGS+=(--ftp-create-dirs)
+	# Without this, curl returns only the result of the last file
+	CURL_ARGS+=(--fail-early)
 	CURL_ARGS+=(-K "$TMP_CURL_UPLOAD_FILE")
 	curl "${CURL_ARGS[@]}"
 	check_exit_status "Could not upload files." "$ERROR_UPLOAD"

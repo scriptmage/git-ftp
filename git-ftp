@@ -1595,7 +1595,7 @@ do
 		-b|--branch*)
 			case "$#,$1" in
 				*,*=*)
-					BRANCH=$(expr 'z$1' : 'z-[^=]*=\(.*\)')
+					BRANCH=$(expr "z$1" : 'z-[^=]*=\(.*\)')
 					;;
 				1,*)
 					print_error_and_die "Too few arguments for option --branch." "$ERROR_MISSING_ARGUMENTS"

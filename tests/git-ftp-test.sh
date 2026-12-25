@@ -1491,6 +1491,19 @@ test_hook_options_keep_next_argument() {
 	done
 }
 
+test_branch_option() {
+	git checkout -q -b other
+	echo 'other' > other.txt
+	git add .
+	git commit -m 'other branch' -q
+	git checkout -q master
+	$GIT_FTP init -n --branch=other
+	assertRemoteFileExists 'other.txt'
+	assertEquals '## master' "$(git status -sb)"
+	$GIT_FTP push -n -b master
+	assertRemoteFileMissing 'other.txt'
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

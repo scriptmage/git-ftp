@@ -1808,6 +1808,13 @@ test_options_override_boolean_config() {
 	assertTrue 'disable-epsv' "echo \"$out\" | grep -q \"Disable EPSV is '1'\""
 }
 
+test_add_scope_without_protocol() {
+	$GIT_FTP_CMD add-scope testing 'john:pw@example.com/www'
+	assertEquals 'example.com/www' "$(git config git-ftp.testing.url)"
+	assertEquals 'john' "$(git config git-ftp.testing.user)"
+	assertEquals 'pw' "$(git config git-ftp.testing.password)"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

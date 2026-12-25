@@ -1713,6 +1713,21 @@ test_failure_restores_branch() {
 	assertEquals 'temporary files' '' "$(ls .git/tmp)"
 }
 
+test_run_from_subdirectory() {
+	add_submodule 'dist/lib'
+	git config -f .git-ftp-config git-ftp.syncroot dist
+	git config -f .git-ftp-config git-ftp.deployedsha1file deployed.txt
+	git add .
+	git commit -m 'config file' -q
+	cd 'dir 1'
+	$GIT_FTP init -n
+	assertEquals 0 $?
+	cd ..
+	assertRemoteFileExists 'deployed.txt'
+	assertRemoteFileExists 'lib/file.txt'
+	assertRemoteFileMissing 'test 1.txt'
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

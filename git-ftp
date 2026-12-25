@@ -71,6 +71,7 @@ TMP_GITFTP_UPLOAD=""
 TMP_GITFTP_DELETE=""
 TMP_GITFTP_INCLUDE=""
 declare -a CURL_ARGS
+declare -a UPLOAD_FILES
 GIT_SUBMODULES=""
 declare -i VERBOSE=0
 # Only -v prints the cached log, so it is needed until all options are read
@@ -487,10 +488,114 @@ upload_file_buffered() {
 	ENC_DEST_FILE="${ENC_DEST_FILE//\?/%3F}"
 	ENC_DEST_FILE="${ENC_DEST_FILE//\"/%22}"
 	ENC_DEST_FILE="${ENC_DEST_FILE//\\/%5C}"
+	UPLOAD_FILES+=("$SRC_FILE")
 	# Same as curl_config_escape and remote_url, but without a subshell per file
 	SRC_FILE="${SRC_FILE//\\/\\\\}"
 	printf '%s\n' "-T \"./${SRC_FILE//\"/\\\"}\"
 url = \"$REMOTE_BASE_URL/${REMOTE_PATH// /%20}$ENC_DEST_FILE\"" >> "$TMP_CURL_UPLOAD_FILE"
+}
+
+# The progress line is only for people: not for -v, -n, files and pipes.
+# It needs Bash 4, GNU stat and curl 7.75. Without them the upload stays quiet.
+shows_upload_progress() {
+	[ $VERBOSE -eq 0 ] && [ -t 1 ] && [ -t 2 ] || return 1
+	[ "${BASH_VERSINFO[0]}" -ge 4 ] && stat -c %s . > /dev/null 2>&1 || return 1
+	local version="$(curl --version | sed -n '1s/^curl \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')"
+	[ "${version% *}" -gt 7 ] || [ "${version#* }" -ge 75 ]
+}
+
+# Reads the output of curl and keeps one progress line up to date on stderr.
+#
+# A line "git-ftp-progress <exit code> <index>" reports a finished transfer.
+# Every other line is an error message of curl and is printed above the bar.
+show_upload_progress() {
+	local -a sizes
+	local -i total_files=${#UPLOAD_FILES[@]} total_bytes=0 done_files=0 done_bytes=0
+	local -i width=80 width_checked=-1
+	local name="" line size code index
+
+	mapfile -t sizes < <(printf '%s\0' "${UPLOAD_FILES[@]}" | xargs -0 stat -L -c %s -- 2> /dev/null)
+	# A missing file would shift the sizes. Count files instead of bytes then.
+	[ ${#sizes[@]} -eq $total_files ] || sizes=()
+	for size in "${sizes[@]}"; do
+		total_bytes+=$size
+	done
+
+	draw_upload_progress
+	while IFS= read -r line; do
+		if [[ $line =~ ^git-ftp-progress\ ([0-9]+)\ ([0-9]+)$ ]]; then
+			code=${BASH_REMATCH[1]}
+			index=${BASH_REMATCH[2]}
+			[ "$code" -eq 0 ] || continue
+			done_files+=1
+			done_bytes+=${sizes[index]:-0}
+			name="${UPLOAD_FILES[index]}"
+		else
+			# The URL of the display version contains no password
+			printf '\r\033[K%s\n' "${line//"$REMOTE_BASE_URL"/$REMOTE_BASE_URL_DISPLAY}" >&2
+		fi
+		draw_upload_progress
+	done
+	printf '\n' >&2
+}
+
+# Draws the progress line with the variables of show_upload_progress.
+draw_upload_progress() {
+	# Follow a resized window, but do not start a process for every file
+	if [ $width_checked -ne $SECONDS ]; then
+		width_checked=$SECONDS
+		width="$(stty size <&2 2> /dev/null | cut -d ' ' -f 2)"
+		[ $width -gt 0 ] || width=80
+	fi
+	# Some terminals wrap when the last column is used
+	local -i limit=$((width - 1)) percent=0 bar=26 filled
+
+	if [ $total_bytes -gt 0 ]; then
+		percent=$((done_bytes * 100 / total_bytes))
+	elif [ $total_files -gt 0 ]; then
+		percent=$((done_files * 100 / total_files))
+	fi
+	# Tenths of a megabyte, rounded
+	local -i done_mb=$(((done_bytes + 50000) / 100000)) total_mb=$(((total_bytes + 50000) / 100000))
+	local text
+	printf -v text '%3d%%  %d/%d  %d.%d/%d.%d MB' $percent $done_files $total_files \
+		$((done_mb / 10)) $((done_mb % 10)) $((total_mb / 10)) $((total_mb % 10))
+
+	# In a narrow window, shorten the bar to keep about 15 columns for the name
+	[ $((limit - ${#text} - 19)) -ge $bar ] || bar=$((limit - ${#text} - 19))
+	if [ $bar -ge 5 ]; then
+		filled=$((bar * percent / 100))
+		local full empty
+		printf -v full '%*s' $filled ''
+		printf -v empty '%*s' $((bar - filled)) ''
+		text="[${full// /#}${empty// /-}] $text"
+	fi
+	text="${text:0:limit}"
+
+	shorten_file_name "$name" $((limit - ${#text} - 2))
+	printf '\r\033[K%s' "$text${SHORT_NAME:+  $SHORT_NAME}" >&2
+}
+
+# Sets SHORT_NAME to the end of a file name that fits into some columns.
+#
+# $1 - file name
+# $2 - number of columns
+shorten_file_name() {
+	local name="${1//[[:cntrl:]]/?}"
+	local -i columns=$2 used=0 code pos tail=${#name}
+	for ((pos = ${#name} - 1; pos >= 0; pos--)); do
+		# Count from U+1100 on as two columns, because many of them are that wide
+		printf -v code '%d' "'${name:pos:1}"
+		used+=$((code >= 0x1100 ? 2 : 1))
+		if [ $used -gt $columns ]; then
+			SHORT_NAME=""
+			[ $columns -lt 6 ] || SHORT_NAME="...${name:tail}"
+			return
+		fi
+		# The part that still fits after three dots
+		[ $used -gt $((columns - 3)) ] || tail=$pos
+	done
+	SHORT_NAME="$name"
 }
 
 fire_upload_buffer() {
@@ -503,7 +608,15 @@ fire_upload_buffer() {
 	# Without this, curl returns only the result of the last file
 	CURL_ARGS+=(--fail-early)
 	CURL_ARGS+=(-K "$TMP_CURL_UPLOAD_FILE")
-	curl "${CURL_ARGS[@]}"
+	if shows_upload_progress; then
+		# No bar from curl, but its errors. stderr is not buffered in a pipe.
+		CURL_ARGS+=(-sS --write-out '%{stderr}git-ftp-progress %{exitcode} %{urlnum}\n')
+		curl "${CURL_ARGS[@]}" 2>&1 | show_upload_progress
+		# Pass on the result of curl, not of the loop
+		(exit "${PIPESTATUS[0]}")
+	else
+		curl "${CURL_ARGS[@]}"
+	fi
 	check_exit_status "Could not upload files." "$ERROR_UPLOAD"
 }
 

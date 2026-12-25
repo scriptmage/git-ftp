@@ -1,6 +1,7 @@
 Unreleased
 =============
 
+* Show the overall upload progress in one line on a terminal (needs Bash 4, GNU stat and curl 7.75)
 * Require curl 7.52 or newer. A failed upload is now reported even if a later file succeeds
 * Require encryption for `ftpes://` URLs instead of falling back to plain FTP
 * Hide the password from the process list and remove temporary files after an interrupt

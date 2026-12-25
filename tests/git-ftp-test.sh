@@ -1649,6 +1649,16 @@ test_file_with_url_and_quote_characters() {
 	assertEquals '' "$($CURL -s -l "$CURL_URL/special/")"
 }
 
+test_password_with_special_characters() {
+	skip_without_local_server
+	password="$GIT_PROJECT_NAME é€ \\n%"
+	LC_ALL=C.UTF-8 $GIT_FTP_CMD init -u test -p "$password" "$GIT_FTP_URL" > /dev/null 2>&1
+	assertTrue 'option' "grep -qxF 'PASS $password' '$GIT_FTP_SERVER_LOG'"
+	password="ask $password"
+	printf '%s\n' "$password" | LC_ALL=C.UTF-8 $GIT_FTP_CMD init -u test -P "$GIT_FTP_URL" > /dev/null 2>&1
+	assertTrue 'prompt' "grep -qxF 'PASS $password' '$GIT_FTP_SERVER_LOG'"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

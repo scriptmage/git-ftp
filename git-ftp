@@ -268,7 +268,7 @@ boolean() {
 ask_for_passwd() {
 	echo -n "Password: "
 	stty -echo > /dev/null 2>&1
-	read REMOTE_PASSWD
+	IFS= read -r REMOTE_PASSWD
 	stty echo > /dev/null 2>&1
 	echo ""
 }
@@ -1178,6 +1178,8 @@ set_remotes() {
 
 # Original implementation http://stackoverflow.com/a/10660730/3377535
 urlencode() {
+	# Encode bytes, not characters
+	local LC_ALL=C
 	local string="${1}"
 	local strlen=${#string}
 	local keepset='[-_.~a-zA-Z0-9]'

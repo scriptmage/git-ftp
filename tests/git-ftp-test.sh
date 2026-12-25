@@ -1688,6 +1688,31 @@ test_several_submodules() {
 	assertRemoteFileExists 'my lib/new.txt'
 }
 
+test_failure_restores_branch() {
+	git checkout -q -b other
+	echo 'new' > denied.txt
+	git add .
+	git commit -m 'upload fails' -q
+	git checkout -q master
+
+	$GIT_FTP init -n -b missing-branch 2> /dev/null
+	assertEquals 'missing branch' $ERROR_GIT $?
+
+	echo 'exit 1' > .git/hooks/pre-ftp-push
+	chmod +x .git/hooks/pre-ftp-push
+	$GIT_FTP init -n -b other
+	assertEquals 'hook' $ERROR_HOOK $?
+	assertEquals 'hook' '## master' "$(git status -sb)"
+	rm .git/hooks/pre-ftp-push
+
+	skip_without_local_server
+	mkdir .git/tmp
+	TMPDIR="$GIT_PROJECT_PATH/.git/tmp" $GIT_FTP init -n -b other > /dev/null 2>&1
+	assertEquals 'upload' $ERROR_UPLOAD $?
+	assertEquals 'upload' '## master' "$(git status -sb)"
+	assertEquals 'temporary files' '' "$(ls .git/tmp)"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

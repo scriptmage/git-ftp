@@ -426,8 +426,14 @@ print_error_and_die() {
 	else
 		write_log "fatal: $1"
 	fi
+	abort "$2"
+}
+
+# Restores the branch of the user and exits.
+abort() {
+	unset_branch
 	cleanup
-	exit "$2"
+	exit "$1"
 }
 
 # Simple info printer
@@ -601,7 +607,7 @@ pre_push_hook() {
 		local scope="${SCOPE:-$REMOTE_HOST}"
 		local url="$REMOTE_BASE_URL_DISPLAY/$REMOTE_PATH"
 		write_log "Trigger pre-ftp-push hook with: $scope, $url, $LOCAL_SHA1, $DEPLOYED_SHA1"
-		print_status | $hook "$scope" "$url" "$LOCAL_SHA1" "$DEPLOYED_SHA1" || exit "$ERROR_HOOK"
+		print_status | $hook "$scope" "$url" "$LOCAL_SHA1" "$DEPLOYED_SHA1" || abort "$ERROR_HOOK"
 	fi
 }
 
@@ -616,7 +622,7 @@ post_push_hook() {
 		local scope="${SCOPE:-$REMOTE_HOST}"
 		local url="$REMOTE_BASE_URL_DISPLAY/$REMOTE_PATH"
 		write_log "Trigger post-ftp-push hook with: $scope, $url, $LOCAL_SHA1, $PREV_DEPLOYED_SHA1"
-		$hook "$scope" "$url" "$LOCAL_SHA1" "$PREV_DEPLOYED_SHA1" || [ "$ENABLE_POST_HOOK_ERRORS" -eq 0 ] || exit "$ERROR_HOOK"
+		$hook "$scope" "$url" "$LOCAL_SHA1" "$PREV_DEPLOYED_SHA1" || [ "$ENABLE_POST_HOOK_ERRORS" -eq 0 ] || abort "$ERROR_HOOK"
 	fi
 }
 
@@ -773,9 +779,8 @@ list_changed_files() {
 		read ANSWER_STATE
 		if [ "$ANSWER_STATE" != "y" ] && [ "$ANSWER_STATE" != "Y" ]; then
 			print_info "Aborting..."
-			cleanup
-			test "$ANSWER_STATE" == "" && exit "$ERROR_USAGE"
-			exit 0
+			test "$ANSWER_STATE" == "" && abort "$ERROR_USAGE"
+			abort 0
 		fi
 		write_log "Taking all files.";
 		list_all_files
@@ -1100,7 +1105,7 @@ set_branch() {
 	if [ -n "$BRANCH" ]; then
 		set_current_branch
 		write_log "Checkout on branch $BRANCH"
-		git checkout "$BRANCH" > /dev/null 2>&1 || print_error_and_die "'$BRANCH' is not a valid branch! Exiting..." "ERROR_GIT"
+		git checkout "$BRANCH" > /dev/null 2>&1 || print_error_and_die "'$BRANCH' is not a valid branch! Exiting..." "$ERROR_GIT"
 	fi
 }
 

@@ -1826,15 +1826,12 @@ do
 			;;
 		--no-verify)
 			EXECUTE_PRE_HOOKS=0
-			shift
 			;;
 		--no-post-hooks)
 			EXECUTE_POST_HOOKS=0
-			shift
 			;;
 		--enable-post-errors)
 			ENABLE_POST_HOOK_ERRORS=1
-			shift
 			;;
 		--auto-init)
 			if [ $AUTO_INIT -eq 0 ]; then

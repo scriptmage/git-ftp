@@ -1483,6 +1483,14 @@ test_failed_upload_before_successful_one() {
 	assertEquals "$deployed" "$(remote_content .git-ftp.log)"
 }
 
+test_hook_options_keep_next_argument() {
+	for option in --no-verify --no-post-hooks --enable-post-errors; do
+		$GIT_FTP init -n $option --dry-run
+		assertEquals "$option" 0 $?
+		assertRemoteFileMissing 'test 1.txt'
+	done
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

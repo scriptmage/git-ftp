@@ -45,7 +45,6 @@ REMOTE_CMD_OPTIONS=("-s")
 LFTP_OPTIONS=""
 ACTION=""
 LOG_CACHE=""
-ERROR_LOG=""
 BRANCH=""
 CURRENT_BRANCH=""
 SCOPE=""
@@ -321,19 +320,6 @@ check_exit_status() {
 	check_exit_status_not_equals $? 0 "$1" "$2"
 }
 
-# Checks if exit status equals a given value. If false sends exit command.
-#
-# $1 - status code to check
-# $2 - code to test against
-# $3 - error message
-# $4 - error code to produce
-#
-check_exit_status_equals() {
-	if [ $1 -eq $2 ]; then
-		print_error_and_die "$3, exiting..." "$4"
-	fi
-}
-
 # Checks if exit status not equals a given value
 #
 # $1 - status code to check
@@ -407,22 +393,6 @@ write_log() {
 		else
 			LOG_CACHE="$(date): $1"
 		fi
-	fi
-}
-
-write_error_log() {
-	write_log "$1"
-	if [ -n "$ERROR_LOG" ]; then
-		ERROR_LOG="$ERROR_LOG\n: $1"
-	else
-		ERROR_LOG="$1"
-	fi
-}
-
-print_error_log() {
-	if [ -n "$ERROR_LOG" ]; then
-		echo "Error log:"
-		echo "$ERROR_LOG"
 	fi
 }
 
@@ -1364,10 +1334,6 @@ remove_scope() {
 
 set_current_branch() {
 	local current="$( (git symbolic-ref HEAD 2> /dev/null || git rev-parse HEAD 2> /dev/null) | sed "s#^refs/heads/##")"
-	if [ "$?" -ne "0" ]; then
-		set_local_sha1
-		current="$LOCAL_SHA1"
-	fi
 	write_log "currently on branch $current"
 	CURRENT_BRANCH="$current"
 }
@@ -1624,8 +1590,30 @@ main() {
 	cache_git_submodules
 	handle_action
 	cleanup
-	print_error_log
 	exit 0
+}
+
+# Reads the value of an option from "--option=value" or from the next argument.
+# Sets OPTION_VALUE, and OPTION_SHIFT to the number of extra arguments used.
+#
+# $@ - remaining command line, starting with the option
+read_option_value() {
+	local hint=""
+	case "$1" in
+		*=*)
+			OPTION_VALUE="${1#*=}"
+			OPTION_SHIFT=0
+			return
+			;;
+		-p|--passwd)
+			hint=" Maybe the manual will help: https://github.com/git-ftp/git-ftp/blob/master/man/git-ftp.1.md#passwords"
+			;;
+	esac
+	if [ $# -lt 2 ] || [[ $2 == -* ]]; then
+		print_error_and_die "Too few arguments for option $1.$hint" "$ERROR_MISSING_ARGUMENTS"
+	fi
+	OPTION_VALUE="$2"
+	OPTION_SHIFT=1
 }
 
 write_log "git-ftp version $VERSION running on $(uname -a)"
@@ -1693,99 +1681,34 @@ do
 			write_log "Using scope $SCOPE if available"
 			;;
 		-b|--branch*)
-			case "$#,$1" in
-				*,*=*)
-					BRANCH=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --branch." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						BRANCH="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --branch." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			BRANCH="$OPTION_VALUE"
 			;;
 		--syncroot*)
-			case "$#,$1" in
-				*,*=*)
-					SYNCROOT="$(expr "z$1" : 'z-[^=]*=\(.*\)')"
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --syncroot." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						SYNCROOT="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --syncroot." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			SYNCROOT="$OPTION_VALUE"
 			write_log "Using syncroot $SYNCROOT if exists."
 			;;
 		-c|--commit*)
-			case "$#,$1" in
-				*,*=*)
-					DEPLOYED_SHA1=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option -c." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						DEPLOYED_SHA1="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option -c." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			DEPLOYED_SHA1="$OPTION_VALUE"
 			write_log "Using commit $DEPLOYED_SHA1 as deployed."
 			;;
 		-p|--passwd*)
-			case "$#,$1" in
-				*,*=*)
-					REMOTE_PASSWD=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option -p." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						REMOTE_PASSWD="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option -p. Maybe the manual will help: https://github.com/git-ftp/git-ftp/blob/master/man/git-ftp.1.md#passwords" "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			REMOTE_PASSWD="$OPTION_VALUE"
 			;;
 		-P|--ask-passwd)
 			ask_for_passwd
 			;;
 		--password-command*)
-			case "$#,$1" in
-				*,*=*)
-					PASSWORD_COMMAND=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --password-command." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						PASSWORD_COMMAND="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --password-command." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			PASSWORD_COMMAND="$OPTION_VALUE"
 			;;
 		-k|--keychain*)
 			USE_KEYCHAIN=1
@@ -1849,58 +1772,19 @@ do
 			write_log "Insecure SSL/TLS connection allowed"
 			;;
 		--cacert*)
-			case "$#,$1" in
-				*,*=*)
-					REMOTE_CACERT=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --cacert" "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						REMOTE_CACERT="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --cacert" "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			REMOTE_CACERT="$OPTION_VALUE"
 			;;
-		--key)
-			case "$#,$1" in
-				*,*=*)
-					CURL_PRIVATE_KEY=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --key." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						CURL_PRIVATE_KEY="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --key." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+		--key|--key=*)
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			CURL_PRIVATE_KEY="$OPTION_VALUE"
 			;;
-		--pubkey)
-			case "$#,$1" in
-				*,*=*)
-					CURL_PUBLIC_KEY=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --pubkey." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						CURL_PUBLIC_KEY="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --pubkey." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+		--pubkey|--pubkey=*)
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			CURL_PUBLIC_KEY="$OPTION_VALUE"
 			;;
 		-A|--active)
 			ACTIVE_MODE=1
@@ -1920,9 +1804,10 @@ do
 				write_log "Disabling EPSV."
 			fi
 			;;
-		--remote-root)
-			REMOTE_ROOT="$2"
-			shift
+		--remote-root|--remote-root=*)
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			REMOTE_ROOT="$OPTION_VALUE"
 			;;
 		--no-verify)
 			EXECUTE_PRE_HOOKS=0
@@ -1940,22 +1825,9 @@ do
 			fi
 			;;
 		-x|--proxy*)
-			case "$#,$1" in
-				*,*=*)
-					CURL_PROXY=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --proxy." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						CURL_PROXY="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --proxy." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			CURL_PROXY="$OPTION_VALUE"
 			;;
 		*)
 			# Pass thru anything that may be meant for fetch.

@@ -1778,6 +1778,20 @@ test_push_link_replaced_by_file() {
 	assertEquals 'a real file' "$(remote_content page.txt)"
 }
 
+test_options_with_value() {
+	for option in -b --branch --syncroot -c --commit -p --passwd --password-command --cacert --key --pubkey --remote-root -x --proxy; do
+		$GIT_FTP_CMD init $option 2> /dev/null
+		assertEquals "$option without value" $ERROR_MISSING_ARGUMENTS $?
+		$GIT_FTP_CMD init $option --dry-run 2> /dev/null
+		assertEquals "$option before another option" $ERROR_MISSING_ARGUMENTS $?
+	done
+	$GIT_FTP_CMD init -n --user="$GIT_FTP_USER" --passwd="$GIT_FTP_PASSWD" --key=a=b --pubkey=c \
+		--cacert=d --syncroot='dir 1' --remote-root="$REMOTE_PATH" "$REMOTE_BASE_URL"
+	assertEquals 0 $?
+	assertRemoteFileExists 'test 1.txt'
+	assertRemoteFileMissing 'test 2.txt'
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

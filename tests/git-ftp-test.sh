@@ -1633,6 +1633,22 @@ test_lock_allows_retry_of_same_commit() {
 	assertEquals 'another commit' $ERROR_REMOTE_LOCKED $?
 }
 
+test_file_with_url_and_quote_characters() {
+	mkdir special
+	for name in '50%20off.txt' '100%.txt' 'what?.txt' 'say "hi".txt' 'back\slash.txt' 'a[1]{b}.txt'; do
+		echo 'content' > "special/$name"
+	done
+	git add .
+	git commit -m 'special names' -q
+	$GIT_FTP init -n
+	assertEquals 0 $?
+	assertEquals "$(ls -A special)" "$($CURL -s -l "$CURL_URL/special/" | tr -d '\r')"
+	git rm -q -r special
+	git commit -m 'delete' -q
+	$GIT_FTP push -n
+	assertEquals '' "$($CURL -s -l "$CURL_URL/special/")"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

@@ -1728,6 +1728,43 @@ test_run_from_subdirectory() {
 	assertRemoteFileMissing 'test 1.txt'
 }
 
+test_password_not_in_process_list() {
+	skip_without lftp
+	for tool in curl lftp; do
+		stub_command $tool "
+			ps -ww -eo args= | grep '$GIT_PROJECT_NAME' | grep '[:, ]$GIT_FTP_PASSWD' >> '$GIT_PROJECT_PATH/.git/leaks'
+			echo $tool >> '$GIT_PROJECT_PATH/.git/calls'
+			exec $(command -v $tool) \"\$@\""
+	done
+	git config git-ftp.user "$GIT_FTP_USER"
+	git config git-ftp.password "$GIT_FTP_PASSWD"
+	add_submodule 'sub'
+	for action in 'init --lock' catchup show pull; do
+		with_stubs $GIT_FTP_CMD $action "$GIT_FTP_URL" > /dev/null 2>&1
+		assertEquals "$action" 0 $?
+	done
+	git rm -q 'test 1.txt'
+	git commit -m 'delete' -q
+	with_stubs $GIT_FTP_CMD push -n "$GIT_FTP_URL"
+	assertEquals 'curl lftp' "$(echo $(sort -u .git/calls))"
+	assertEquals '' "$(cat .git/leaks)"
+}
+
+test_interrupt_removes_temporary_files() {
+	stub_command curl "
+		[ \"\$1\" = --version ] && exec $(command -v curl) --version
+		ls '$GIT_PROJECT_PATH/.git/tmp' >> '$GIT_PROJECT_PATH/.git/seen'
+		kill -s \$SIGNAL \$PPID"
+	mkdir .git/tmp
+	for SIGNAL in INT TERM; do
+		export SIGNAL
+		TMPDIR="$GIT_PROJECT_PATH/.git/tmp" with_stubs $GIT_FTP show > /dev/null 2>&1
+		assertTrue "$SIGNAL: no temporary files seen" "[ -s .git/seen ]"
+		assertEquals "$SIGNAL" '' "$(ls .git/tmp)"
+		rm .git/seen
+	done
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

@@ -33,7 +33,9 @@ URL=""
 REMOTE_PROTOCOL=""
 REMOTE_HOST=""
 REMOTE_USER=""
-REMOTE_PASSWD=""
+# Set by git-ftp itself when it handles a submodule, see run_in_submodule
+REMOTE_PASSWD="$GIT_FTP_SUBMODULE_PASSWD"
+unset GIT_FTP_SUBMODULE_PASSWD
 REMOTE_BASE_URL=""
 REMOTE_BASE_URL_DISPLAY=""
 REMOTE_ROOT=""
@@ -64,6 +66,8 @@ LFTP_COMMAND_SETTINGS=""
 TMP_DIR=""
 TMP_CURL_UPLOAD_FILE=""
 TMP_CURL_DELETE_FILE=""
+TMP_CURL_URL_FILE=""
+TMP_LFTP_FILE=""
 TMP_GITFTP_UPLOAD=""
 TMP_GITFTP_DELETE=""
 TMP_GITFTP_INCLUDE=""
@@ -476,6 +480,18 @@ remote_url() {
 	printf '%s\n' "$REMOTE_BASE_URL/${REMOTE_PATH// /%20}$1"
 }
 
+# Runs curl with CURL_ARGS. The URL contains the password. It is passed in a
+# private file, because everybody can read the arguments of a process.
+#
+# $1 - URL
+# $2... - additional arguments
+run_curl() {
+	local url="$1"
+	shift
+	printf 'url = "%s"\n' "$(curl_config_escape "$url")" > "$TMP_CURL_URL_FILE"
+	curl "${CURL_ARGS[@]}" "$@" -K "$TMP_CURL_URL_FILE"
+}
+
 upload_file() {
 	local SRC_FILE="$1"
 	local DEST_FILE="$2"
@@ -486,8 +502,7 @@ upload_file() {
 	set_default_curl_options
 	CURL_ARGS+=(-T "$SRC_FILE")
 	CURL_ARGS+=(--ftp-create-dirs)
-	CURL_ARGS+=("$(remote_url "$DEST_FILE")")
-	curl "${CURL_ARGS[@]}"
+	run_curl "$(remote_url "$DEST_FILE")"
 }
 
 upload_file_buffered() {
@@ -541,11 +556,10 @@ delete_file() {
 	local FILENAME="$1"
 	set_default_curl_options
 	CURL_ARGS+=(-Q "$(remote_delete_command "$FILENAME")")
-	CURL_ARGS+=("$REMOTE_BASE_URL")
 	if [ "${REMOTE_CMD_OPTIONS[0]}" = "-v" ]; then
-		curl "${CURL_ARGS[@]}"
+		run_curl "$REMOTE_BASE_URL"
 	else
-		curl "${CURL_ARGS[@]}" > /dev/null 2>&1
+		run_curl "$REMOTE_BASE_URL" > /dev/null 2>&1
 	fi
 	if [ $? -ne 0 ]; then
 		write_log "WARNING: Could not delete ${REMOTE_PATH}${FILENAME}, continuing..."
@@ -577,8 +591,7 @@ fire_delete_buffer() {
 get_file_content() {
 	local SRC_FILE="$1"
 	set_default_curl_options
-	CURL_ARGS+=("$(remote_url "$SRC_FILE")")
-	curl "${CURL_ARGS[@]}"
+	run_curl "$(remote_url "$SRC_FILE")"
 }
 
 set_local_sha1() {
@@ -742,7 +755,6 @@ set_deployed_sha1_for_push() {
 }
 
 set_changed_files() {
-	set_tmp
 	# Get raw list of files
 	if [ $IGNORE_DEPLOYED -ne 0 ]; then
 		write_log "Taking all files.";
@@ -902,18 +914,14 @@ handle_file_sync() {
 handle_submodule_sync() {
 	print_info "Handling submodule sync for $1."
 	set_submodule_args
-	(
-		cd "${SYNCROOT}$1" && "$0" "$ACTION" "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}$1"
-	)
+	run_in_submodule "$1" "$ACTION"
 
 	local EXIT_CODE=$?
 
 	# Pushing failed. Submodule may not be initialized
 	if [ "$EXIT_CODE" -eq "$ERROR_DOWNLOAD" ] && [ "$ACTION" == "push" ]; then
 		print_info "Could not push $1, trying to init..."
-		(
-			cd "${SYNCROOT}$1" && "$0" init "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}$1"
-		)
+		run_in_submodule "$1" init
 		check_exit_status "Failed to sync submodules." "$ERROR_UPLOAD"
 	elif [ $EXIT_CODE -ne 0 ]; then
 		print_error_and_die "Failed to sync submodules." "$ERROR_UPLOAD"
@@ -928,16 +936,25 @@ submodule_catchup() {
 	while IFS= read -r submodule
 	do
 		print_info "Catching up submodule $submodule."
-		(
-			cd "$submodule" && "$0" "$ACTION" "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}${submodule#"$SYNCROOT"}"
-		) < /dev/null
+		run_in_submodule "${submodule#"$SYNCROOT"}" "$ACTION"
 		check_exit_status "Failed to sync submodules." "$ERROR_UPLOAD"
 	done <<< "$GIT_SUBMODULES"
 }
 
+# Starts git-ftp in a submodule. The password is passed in the environment,
+# because everybody can read the arguments of a process.
+#
+# $1 - path of the submodule below the syncroot
+# $2 - action
+run_in_submodule() {
+	(
+		cd "${SYNCROOT}$1" && GIT_FTP_SUBMODULE_PASSWD="$REMOTE_PASSWD" \
+			"$0" "$2" "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}$1"
+	) < /dev/null
+}
+
 set_submodule_args() {
 	args=(--user "$REMOTE_USER")
-	[ -n "$REMOTE_PASSWD" ] && args+=(--passwd "$REMOTE_PASSWD")
 	[ -n "$CURL_PRIVATE_KEY" ] && args+=(--key "$CURL_PRIVATE_KEY")
 	[ -n "$CURL_PUBLIC_KEY" ] && args+=(--pubkey "$CURL_PUBLIC_KEY")
 
@@ -1138,8 +1155,12 @@ set_tmp() {
 		TMP_DIR="$(pwd)/.git/git-ftp-tmp"
 		mkdir -p "$TMP_DIR"
 	fi
+	# Some of these files contain the password. Remove them after Ctrl+C, too.
+	trap cleanup EXIT
 	TMP_CURL_UPLOAD_FILE="$TMP_DIR/curl_upload_list"
 	TMP_CURL_DELETE_FILE="$TMP_DIR/curl_delete_list"
+	TMP_CURL_URL_FILE="$TMP_DIR/curl_url"
+	TMP_LFTP_FILE="$TMP_DIR/lftp_commands"
 	TMP_GITFTP_UPLOAD="$TMP_DIR/upload_tmp"
 	TMP_GITFTP_DELETE="$TMP_DIR/delete_tmp"
 	TMP_GITFTP_INCLUDE="$TMP_DIR/include_tmp"
@@ -1275,8 +1296,10 @@ download_remote_updates () {
 	local lftp_exit="wait all && exit"
 	
 	lftp_command="$LFTP_COMMAND_SETTINGS $lftp_cd $lftp_action $lftp_exit"
-	# After a failed command, lftp would wait for input on a terminal
-	out="$(lftp $LFTP_OPTIONS -e "$lftp_command" -u "${REMOTE_USER},${REMOTE_PASSWD}" "${LFTP_PROTOCOL}://${REMOTE_HOST}/" 2>&1 < /dev/null)"
+	# The commands contain the password, so they are passed in a private file
+	local login="$(curl_config_escape "${REMOTE_USER},${REMOTE_PASSWD}")"
+	printf '%s\n' "open -u \"$login\" \"${LFTP_PROTOCOL}://${REMOTE_HOST}/\" && $lftp_command" > "$TMP_LFTP_FILE"
+	out="$(lftp $LFTP_OPTIONS -f "$TMP_LFTP_FILE" 2>&1 < /dev/null)"
 	local EXIT_CODE=$?
 	print_info "$out"
 	return $EXIT_CODE
@@ -1517,13 +1540,12 @@ check_remote_access() {
 	write_log "Check if $REMOTE_BASE_URL_DISPLAY is accessible."
 	set_default_curl_options
 	CURL_ARGS+=(--ftp-create-dirs)
-	CURL_ARGS+=("$(remote_url)")
-	curl "${CURL_ARGS[@]}" > /dev/null
+	run_curl "$(remote_url)" > /dev/null
 	
 	local EXIT_CODE=$?
 	if [ "$REMOTE_PROTOCOL" == "sftp" ] && [ $EXIT_CODE -eq 78 ]; then
 		write_log "Create $REMOTE_PATH"
-		curl "${CURL_ARGS[@]}" -Q "MKDIR $REMOTE_PATH" > /dev/null
+		run_curl "$(remote_url)" -Q "MKDIR $REMOTE_PATH" > /dev/null
 		EXIT_CODE=$?
 	fi
 
@@ -1588,6 +1610,7 @@ main() {
 	# Settings and paths are relative to the root of the repository.
 	# Only a snapshot creates a new one.
 	[ "$ACTION" = "snapshot" ] || check_is_git_project
+	set_tmp
 	set_syncroot
 	cache_git_submodules
 	handle_action

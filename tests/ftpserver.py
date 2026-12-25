@@ -26,6 +26,9 @@ LOG_LOCK = threading.Lock()
 
 
 class Handler(socketserver.StreamRequestHandler):
+    # Without this, two short replies in a row take 40 ms
+    disable_nagle_algorithm = True
+
     def reply(self, text):
         self.wfile.write(os.fsencode(text) + b"\r\n")
 

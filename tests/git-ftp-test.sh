@@ -1504,6 +1504,30 @@ test_branch_option() {
 	assertRemoteFileMissing 'other.txt'
 }
 
+# Creates a fake command that is found before the real one.
+#
+# $1 - command name
+# $2 - shell code to run instead
+stub_command() {
+	mkdir -p "$GIT_PROJECT_PATH/.git/stubs"
+	printf '#!/usr/bin/env bash\n%s\n' "$2" > "$GIT_PROJECT_PATH/.git/stubs/$1"
+	chmod +x "$GIT_PROJECT_PATH/.git/stubs/$1"
+}
+
+with_stubs() {
+	PATH="$GIT_PROJECT_PATH/.git/stubs:$PATH" "$@"
+}
+
+test_uninstall_man_keeps_other_pages() {
+	stub_command mandb 'exit 0'
+	mkdir man1
+	touch man1/git-ftp.1 man1/other.1
+	with_stubs make -s -C "$(dirname "$TESTDIR")" uninstall-man mandir="$GIT_PROJECT_PATH/man1"
+	assertEquals 0 $?
+	assertFalse 'git-ftp.1 still exists' "[ -e man1/git-ftp.1 ]"
+	assertTrue 'other.1 was deleted' "[ -e man1/other.1 ]"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

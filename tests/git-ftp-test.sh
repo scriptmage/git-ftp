@@ -1528,6 +1528,14 @@ test_uninstall_man_keeps_other_pages() {
 	assertTrue 'other.1 was deleted' "[ -e man1/other.1 ]"
 }
 
+test_ftpes_requires_encryption() {
+	skip_without_local_server
+	user="ftpes-$GIT_PROJECT_NAME"
+	$GIT_FTP_CMD init -u "$user" -p secret "ftpes://$GIT_FTP_HOST$GIT_FTP_PORT/$REMOTE_PATH" > /dev/null 2>&1
+	assertEquals $ERROR_UPLOAD $?
+	assertFalse 'login sent without encryption' "grep '$user' '$GIT_FTP_SERVER_LOG'"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

@@ -944,7 +944,7 @@ handle_remote_protocol_options() {
 	# Options for curl if using FTPES
 	if [ "$REMOTE_PROTOCOL" = "ftpes" ]; then
 		CURL_PROTOCOL="ftp"
-		REMOTE_CMD_OPTIONS+=("--ssl")
+		REMOTE_CMD_OPTIONS+=("--ssl-reqd")
 	fi
 
 	# Require users' explicit consent for insecure connections

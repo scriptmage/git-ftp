@@ -1564,6 +1564,41 @@ test_pull_keeps_old_stash_with_translated_git() {
 	assertEquals 1 "$(git stash list | wc -l | tr -d ' ')"
 }
 
+test_pull_unknown_commit() {
+	skip_without lftp
+	unknown='1234567890123456789012345678901234567890'
+	echo "$unknown" | $CURL -s --ftp-create-dirs -T - "$CURL_URL/.git-ftp.log"
+	$GIT_FTP pull > /dev/null 2>&1
+	assertEquals $ERROR_GIT $?
+	assertTrue 'local file deleted' "[ -e 'test 1.txt' ]"
+	assertEquals 'commit added' 1 "$(git log --oneline | wc -l | tr -d ' ')"
+	assertEquals "$unknown" "$(remote_content .git-ftp.log)"
+}
+
+test_failed_download() {
+	skip_without lftp
+	stub_command lftp 'echo partial > partial.txt; exit 1'
+	$GIT_FTP init -n
+	deployed="$(remote_content .git-ftp.log)"
+	git commit --allow-empty -m 'not deployed' -q
+	echo 'mine' > untracked.txt
+	with_stubs $GIT_FTP pull > /dev/null 2>&1
+	assertEquals pull $ERROR_DOWNLOAD $?
+	assertEquals "$deployed" "$(remote_content .git-ftp.log)"
+	assertEquals '## master ?? untracked.txt' "$(echo $(git status -sb))"
+	assertEquals '' "$(git stash list)"
+	rm untracked.txt
+	with_stubs $GIT_FTP download > /dev/null 2>&1
+	assertEquals download $ERROR_DOWNLOAD $?
+	git clean -qfd
+	$GIT_FTP download --remote-root missing > /dev/null 2>&1
+	assertEquals 'missing remote folder' $ERROR_DOWNLOAD $?
+	assertTrue 'local file deleted' "[ -e 'test 1.txt' ]"
+	$CURL -s -Q "-*DELE $REMOTE_PATH/.git-ftp.log" "$REMOTE_BASE_URL" > /dev/null
+	with_stubs $GIT_FTP snapshot > /dev/null 2>&1
+	assertEquals snapshot $ERROR_DOWNLOAD $?
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

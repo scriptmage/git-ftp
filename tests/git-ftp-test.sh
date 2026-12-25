@@ -1599,6 +1599,24 @@ test_failed_download() {
 	assertEquals snapshot $ERROR_DOWNLOAD $?
 }
 
+# There is no SFTP server for the tests. This checks the commands for curl.
+test_sftp_delete_command() {
+	stub_command curl "
+		[ \"\$1\" = --version ] && exec $(command -v curl) --version
+		while [ \$# -gt 0 ]; do
+			[ \"\$1\" = -K ] && grep -e -Q \"\$2\" >> '$GIT_PROJECT_PATH/.git/commands'
+			[ \"\$1\" = -Q ] && echo \"\$2\" >> '$GIT_PROJECT_PATH/.git/commands'
+			shift
+		done"
+	$CURL --version | grep '^Protocols:' | grep -qw sftp || startSkipping
+	git rm -q 'test 1.txt'
+	git commit -m 'delete' -q
+	with_stubs $GIT_FTP_CMD push -n -l -u me -p secret -c HEAD~1 "sftp://example.invalid/www" > /dev/null
+	assertEquals 0 $?
+	assertEquals '-Q "*rm \"/www/test 1.txt\""
+*rm "/www/git-ftp.lck"' "$(cat .git/commands)"
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

@@ -39,7 +39,6 @@ REMOTE_BASE_URL_DISPLAY=""
 REMOTE_ROOT=""
 REMOTE_PATH=""
 REMOTE_CACERT=""
-REMOTE_DELETE_CMD="-*DELE "
 REMOTE_CMD_OPTIONS=("-s")
 LFTP_OPTIONS=""
 ACTION=""
@@ -501,10 +500,30 @@ fire_upload_buffer() {
 	check_exit_status "Could not upload files." "$ERROR_UPLOAD"
 }
 
+# Prints the curl quote command that deletes a file below the remote path.
+# The asterisk makes curl continue if the command fails.
+remote_delete_command() {
+	local path="${REMOTE_PATH}$1"
+	if [ "$REMOTE_PROTOCOL" = "sftp" ]; then
+		# SFTP uses absolute paths and curl splits unquoted ones at spaces
+		path="${path//\\/\\\\}"
+		path="${path//\"/\\\"}"
+		printf '%s\n' "*rm \"/$path\""
+	else
+		printf '%s\n' "-*DELE $path"
+	fi
+}
+
+# Escapes a value for a quoted string in a curl config file.
+curl_config_escape() {
+	local value="${1//\\/\\\\}"
+	printf '%s\n' "${value//\"/\\\"}"
+}
+
 delete_file() {
 	local FILENAME="$1"
 	set_default_curl_options
-	CURL_ARGS+=(-Q "${REMOTE_DELETE_CMD}${REMOTE_PATH}${FILENAME}")
+	CURL_ARGS+=(-Q "$(remote_delete_command "$FILENAME")")
 	CURL_ARGS+=("$REMOTE_BASE_URL")
 	if [ "${REMOTE_CMD_OPTIONS[0]}" = "-v" ]; then
 		curl "${CURL_ARGS[@]}"
@@ -517,7 +536,7 @@ delete_file() {
 }
 
 delete_file_buffered() {
-	echo "-Q \"${REMOTE_DELETE_CMD}${REMOTE_PATH}${1}\"" >> "$TMP_CURL_DELETE_FILE"
+	echo "-Q \"$(curl_config_escape "$(remote_delete_command "$1")")\"" >> "$TMP_CURL_DELETE_FILE"
 }
 
 fire_delete_buffer() {
@@ -941,9 +960,6 @@ handle_remote_protocol_options() {
 			write_log "Automatically using ssh public key file ${CURL_PRIVATE_KEY}.pub"
 			REMOTE_CMD_OPTIONS+=("--pubkey" "${CURL_PRIVATE_KEY}.pub")
 		fi
-
-		# SFTP uses a different remove command and uses absolute paths
-		REMOTE_DELETE_CMD="rm /"
 	fi
 
 	# Check for using cacert

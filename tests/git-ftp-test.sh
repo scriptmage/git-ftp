@@ -1659,6 +1659,35 @@ test_password_with_special_characters() {
 	assertTrue 'prompt' "grep -qxF 'PASS $password' '$GIT_FTP_SERVER_LOG'"
 }
 
+# $1 - path of the new submodule
+add_submodule() {
+	mkdir -p "$1"
+	(
+		cd "$1"
+		echo 'content' > file.txt
+		git init -q
+		git add .
+		git commit -m 'initial submodule commit' -q
+	)
+	git submodule -q add "./$1" "$1" > /dev/null
+	git commit -m "adding submodule $1" -q
+}
+
+test_several_submodules() {
+	add_submodule 'dist/one'
+	add_submodule 'dist/my lib'
+	$GIT_FTP catchup -n --syncroot dist
+	assertEquals 0 $?
+	assertRemoteFileExists 'one/.git-ftp.log'
+	assertRemoteFileExists 'my lib/.git-ftp.log'
+
+	(cd 'dist/my lib' && echo 'new' > new.txt && git add . && git commit -m 'new file' -q)
+	git commit -a -m 'update submodule' -q
+	$GIT_FTP push -n --syncroot dist
+	assertEquals 0 $?
+	assertRemoteFileExists 'my lib/new.txt'
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

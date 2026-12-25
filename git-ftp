@@ -68,7 +68,7 @@ TMP_GITFTP_UPLOAD=""
 TMP_GITFTP_DELETE=""
 TMP_GITFTP_INCLUDE=""
 declare -a CURL_ARGS
-declare -a GIT_SUBMODULES
+GIT_SUBMODULES=""
 declare -i VERBOSE=0
 declare -i IGNORE_DEPLOYED=0
 declare -i DOWNLOAD_CHANGED_ONLY=0
@@ -243,12 +243,14 @@ usage() {
 	exit "$ERROR_USAGE"
 }
 
+# Stores the paths of all initialised submodules, one per line.
 cache_git_submodules() {
-	GIT_SUBMODULES="$(git submodule status -- "$SYNCROOT" 2>/dev/null | grep -v '^-' | awk '{print $2}')"
+	# Format: status character, commit id, space, path, optional " (description)"
+	GIT_SUBMODULES="$(git submodule status -- "$SYNCROOT" 2>/dev/null | sed -e '/^-/d' -e 's/^.[0-9a-f]* //' -e 's/ ([^()]*)$//')"
 }
 
 is_submodule() {
-	echo "${GIT_SUBMODULES[@]}" | grep -Fxq -- "$1"
+	echo "$GIT_SUBMODULES" | grep -Fxq -- "$1"
 }
 
 boolean() {
@@ -463,6 +465,11 @@ set_default_curl_options() {
 	fi
 }
 
+# Prints the URL of a file below the remote path.
+remote_url() {
+	printf '%s\n' "$REMOTE_BASE_URL/${REMOTE_PATH// /%20}$1"
+}
+
 upload_file() {
 	local SRC_FILE="$1"
 	local DEST_FILE="$2"
@@ -473,7 +480,7 @@ upload_file() {
 	set_default_curl_options
 	CURL_ARGS+=(-T "$SRC_FILE")
 	CURL_ARGS+=(--ftp-create-dirs)
-	CURL_ARGS+=("$REMOTE_BASE_URL/${REMOTE_PATH}${DEST_FILE}")
+	CURL_ARGS+=("$(remote_url "$DEST_FILE")")
 	curl "${CURL_ARGS[@]}"
 }
 
@@ -487,7 +494,7 @@ upload_file_buffered() {
 	ENC_DEST_FILE="${ENC_DEST_FILE//\"/%22}"
 	ENC_DEST_FILE="${ENC_DEST_FILE//\\/%5C}"
 	printf '%s\n' "-T \"./$(curl_config_escape "$SRC_FILE")\"
-url = \"$REMOTE_BASE_URL/${REMOTE_PATH}${ENC_DEST_FILE}\"" >> "$TMP_CURL_UPLOAD_FILE"
+url = \"$(remote_url "$ENC_DEST_FILE")\"" >> "$TMP_CURL_UPLOAD_FILE"
 }
 
 fire_upload_buffer() {
@@ -564,7 +571,7 @@ fire_delete_buffer() {
 get_file_content() {
 	local SRC_FILE="$1"
 	set_default_curl_options
-	CURL_ARGS+=("$REMOTE_BASE_URL/${REMOTE_PATH}${SRC_FILE}")
+	CURL_ARGS+=("$(remote_url "$SRC_FILE")")
 	curl "${CURL_ARGS[@]}"
 }
 
@@ -913,11 +920,14 @@ submodule_catchup() {
 	set_submodule_args
 	url="$(git config git-ftp.url)"
 	print_info "Submodules are $GIT_SUBMODULES"
-	for submodule in "${GIT_SUBMODULES[@]}"
+	while IFS= read -r submodule
 	do
 		print_info "Catching up submodule $submodule."
-		cd "${SYNCROOT}$submodule" && "$0" "$ACTION" "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}$submodule"
-	done
+		(
+			cd "$submodule" && "$0" "$ACTION" "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}${submodule#"$SYNCROOT"}"
+		) < /dev/null
+		check_exit_status "Failed to sync submodules." "$ERROR_UPLOAD"
+	done <<< "$GIT_SUBMODULES"
 }
 
 set_submodule_args() {
@@ -1509,7 +1519,7 @@ check_remote_access() {
 	write_log "Check if $REMOTE_BASE_URL_DISPLAY is accessible."
 	set_default_curl_options
 	CURL_ARGS+=(--ftp-create-dirs)
-	CURL_ARGS+=("$REMOTE_BASE_URL/$REMOTE_PATH")
+	CURL_ARGS+=("$(remote_url)")
 	curl "${CURL_ARGS[@]}" > /dev/null
 	
 	local EXIT_CODE=$?

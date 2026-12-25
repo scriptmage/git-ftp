@@ -1536,6 +1536,16 @@ test_ftpes_requires_encryption() {
 	assertFalse 'login sent without encryption' "grep '$user' '$GIT_FTP_SERVER_LOG'"
 }
 
+test_deployed_sha1_is_no_git_option() {
+	target="$GIT_PROJECT_PATH/.git/written-by-server"
+	echo "--output=$target" | $CURL -s --ftp-create-dirs -T - "$CURL_URL/.git-ftp.log"
+	for action in 'push -f' show log pull; do
+		$GIT_FTP $action > /dev/null 2>&1
+		assertEquals "$action" $ERROR_DOWNLOAD $?
+		assertFalse "$action wrote a file" "[ -e '$target' ]"
+	done
+}
+
 disabled_test_file_named_dash() {
 	echo "foobar" > -
 	assertTrue 'test failed: file named - not there as expected' "[ -f '$GIT_PROJECT_PATH/-' ]"

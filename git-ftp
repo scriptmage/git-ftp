@@ -673,6 +673,17 @@ set_deployed_sha1_failable() {
 	# Get the last commit (SHA) we deployed if not ignored or not found
 	write_log "Retrieving last commit from $REMOTE_BASE_URL_DISPLAY/$REMOTE_PATH."
 	DEPLOYED_SHA1="$(get_file_content "$DEPLOYED_SHA1_FILE")"
+	local EXIT_CODE=$?
+	check_deployed_sha1_is_no_option
+	return $EXIT_CODE
+}
+
+# The value comes from the server. Git must not read it as an option like
+# --output, which would overwrite a local file.
+check_deployed_sha1_is_no_option() {
+	case "$DEPLOYED_SHA1" in
+		-*) print_error_and_die "The file $DEPLOYED_SHA1_FILE on the server does not contain a commit id. Exiting..." "$ERROR_DOWNLOAD" ;;
+	esac
 }
 
 set_deployed_sha1() {
@@ -1375,6 +1386,7 @@ action_show() {
 	check_curl_access
 	DEPLOYED_SHA1="$(get_file_content "$DEPLOYED_SHA1_FILE")"
 	check_exit_status "Could not get uploaded log file" "$ERROR_DOWNLOAD"
+	check_deployed_sha1_is_no_option
 	git show "$DEPLOYED_SHA1"
 }
 
@@ -1383,6 +1395,7 @@ action_log() {
 	check_curl_access
 	DEPLOYED_SHA1="$(get_file_content "$DEPLOYED_SHA1_FILE")"
 	check_exit_status "Could not get uploaded log file" "$ERROR_DOWNLOAD"
+	check_deployed_sha1_is_no_option
 	git log "$DEPLOYED_SHA1"
 }
 

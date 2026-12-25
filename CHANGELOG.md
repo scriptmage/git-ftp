@@ -1,4 +1,4 @@
-Unreleased
+Version 1.7.0
 =============
 
 * Show the overall upload progress in one line on a terminal (needs Bash 4, GNU stat and curl 7.75)

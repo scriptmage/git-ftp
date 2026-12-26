@@ -24,6 +24,7 @@
 readonly DEFAULT_PROTOCOL="ftp"
 readonly REMOTE_LCK_FILE="$(basename "$0").lck"
 readonly SYSTEM="$(uname)"
+readonly INCLUDE_LOG_FILE=".git-ftp-include.log"
 readonly VERSION='1.7.0'
 
 # ------------------------------------------------------------
@@ -70,6 +71,9 @@ TMP_LFTP_FILE=""
 TMP_GITFTP_UPLOAD=""
 TMP_GITFTP_DELETE=""
 TMP_GITFTP_INCLUDE=""
+TMP_INCLUDE_PATHS=""
+TMP_INCLUDE_LOCAL=""
+TMP_INCLUDE_KNOWN=""
 declare -a CURL_ARGS
 declare -a UPLOAD_FILES
 GIT_SUBMODULES=""
@@ -77,6 +81,7 @@ declare -i VERBOSE=0
 # Only -v prints the cached log, so it is needed until all options are read
 declare -i CACHE_LOG=1
 declare -i IGNORE_DEPLOYED=0
+declare -i SKIP_UNCHANGED_INCLUDES=1
 declare -i DOWNLOAD_CHANGED_ONLY=0
 declare -i DRY_RUN=0
 declare -i FORCE=0
@@ -862,6 +867,7 @@ set_changed_files() {
 list_all_files() {
 	git ls-files -z -- "${SYNCROOT:-.}" > "$TMP_GITFTP_UPLOAD"
 	touch "$TMP_GITFTP_DELETE"
+	SKIP_UNCHANGED_INCLUDES=0
 }
 
 list_changed_files() {
@@ -899,7 +905,7 @@ add_include_files() {
 	local tmp_include_sources="$TMP_DIR/include_sources_tmp"
 	grep -v '^#.*$\|^\s*$' '.git-ftp-include' | tr -d '\r' > "$TMP_GITFTP_INCLUDE"
 	grep '^!' "$TMP_GITFTP_INCLUDE" | sed 's/^!//' | while read TARGET; do
-		add_include_file "$TARGET"
+		add_include_file "$TARGET" "$TMP_GITFTP_UPLOAD"
 	done
 	local AGAINST="${DEPLOYED_SHA1:-"$(git hash-object -t tree /dev/null)"}"
 	grep ':' "$TMP_GITFTP_INCLUDE" | while read LINE; do
@@ -911,22 +917,25 @@ add_include_files() {
 			SOURCE="$SYNCROOT/$SOURCE"
 		fi
 		if ! git diff --quiet "$AGAINST" -- "$SOURCE"; then
-			add_include_file "$TARGET"
+			add_include_file "$TARGET" "$TMP_INCLUDE_PATHS"
 		fi
 	done
+	add_changed_include_files
 	rm -f "$tmp_include_sources"
 	rm -f "$TMP_GITFTP_INCLUDE"
 }
 
+# $1 - file or directory
+# $2 - list to add the files to
 add_include_file() {
 	local TARGET="${1}"
 	if [ -e "$TARGET" ]; then
 		if [ -d "$TARGET" ]; then
 			write_log "Including all files in $TARGET for upload."
-			find "$TARGET" -type f -print0 >> "$TMP_GITFTP_UPLOAD"
+			find "$TARGET" -type f -print0 >> "$2"
 		elif [ -f "$TARGET" ]; then
 			write_log "Including $TARGET for upload."
-			printf '%s\0' "$TARGET" >> "$TMP_GITFTP_UPLOAD"
+			printf '%s\0' "$TARGET" >> "$2"
 		fi
 	else
 		if echo "$TARGET" | grep -v '/$'; then
@@ -936,6 +945,83 @@ add_include_file() {
 			write_log "Deletion of directory $TARGET is not supported."
 		fi
 	fi
+}
+
+# Git does not know which untracked files changed. $INCLUDE_LOG_FILE stores what
+# was uploaded, one line per file: <id of the remote> <commit> <hash><tab><path>
+# The lines are only used while the server still has the same commit.
+include_log_remote() {
+	# Only a hash, because the URL and the user name are private
+	printf '%s\n' "$REMOTE_PROTOCOL://$REMOTE_USER@$REMOTE_HOST/$REMOTE_PATH" "$SYNCROOT" | git hash-object --stdin
+}
+
+# Adds the files of $TMP_INCLUDE_PATHS that are new or differ from the log.
+add_changed_include_files() {
+	local file prefix="$(include_log_remote) $DEPLOYED_SHA1 "
+	touch "$TMP_INCLUDE_PATHS" "$TMP_INCLUDE_KNOWN"
+	if [ -f "$INCLUDE_LOG_FILE" ]; then
+		PREFIX="$prefix" awk 'index($0, ENVIRON["PREFIX"]) == 1 { print substr($0, length(ENVIRON["PREFIX"]) + 1) }' \
+			"$INCLUDE_LOG_FILE" | LC_ALL=C sort -u > "$TMP_INCLUDE_KNOWN"
+	fi
+
+	while IFS= read -r -d '' file; do
+		case "$file" in
+			# git hash-object cannot read these names from a list
+			*$'\n'*|\"*) printf '%s\0' "$file" >> "$TMP_GITFTP_UPLOAD" ;;
+			*) printf '%s\n' "$file" ;;
+		esac
+	done < "$TMP_INCLUDE_PATHS" > "$TMP_INCLUDE_PATHS.names"
+
+	if ! git hash-object --no-filters --stdin-paths < "$TMP_INCLUDE_PATHS.names" > "$TMP_INCLUDE_PATHS.hashes"; then
+		write_log "Could not read all included files, taking all of them."
+		tr '\n' '\0' < "$TMP_INCLUDE_PATHS.names" >> "$TMP_GITFTP_UPLOAD"
+		: > "$TMP_INCLUDE_LOCAL"
+		return
+	fi
+	paste "$TMP_INCLUDE_PATHS.hashes" "$TMP_INCLUDE_PATHS.names" | LC_ALL=C sort -u > "$TMP_INCLUDE_LOCAL"
+
+	if [ $SKIP_UNCHANGED_INCLUDES -eq 1 ]; then
+		LC_ALL=C comm -23 "$TMP_INCLUDE_LOCAL" "$TMP_INCLUDE_KNOWN"
+	else
+		cat "$TMP_INCLUDE_LOCAL"
+	fi > "$TMP_INCLUDE_LOCAL.changed"
+	cut -f 2- "$TMP_INCLUDE_LOCAL.changed" | tr '\n' '\0' >> "$TMP_GITFTP_UPLOAD"
+	local -i skipped=$(($(wc -l < "$TMP_INCLUDE_LOCAL") - $(wc -l < "$TMP_INCLUDE_LOCAL.changed")))
+	[ $skipped -eq 0 ] || print_info "Skipping $skipped unchanged included file$([ $skipped -ne 1 ] && echo 's')."
+}
+
+# Call this before the upload. It removes the files from the log that are about
+# to change on the server, so that they are uploaded again after a failure.
+start_include_log() {
+	[ -f "$TMP_INCLUDE_LOCAL" ] || return
+	cat "$TMP_GITFTP_UPLOAD" "$TMP_GITFTP_DELETE" | tr '\0' '\n' > "$TMP_INCLUDE_PATHS.synced"
+	awk 'FILENAME == ARGV[1] { synced[$0]; next } !(substr($0, index($0, "\t") + 1) in synced)' \
+		"$TMP_INCLUDE_PATHS.synced" "$TMP_INCLUDE_KNOWN" > "$TMP_INCLUDE_KNOWN.kept"
+	awk 'FILENAME == ARGV[1] { synced[$0]; next } substr($0, index($0, "\t") + 1) in synced' \
+		"$TMP_INCLUDE_PATHS.synced" "$TMP_INCLUDE_LOCAL" > "$TMP_INCLUDE_LOCAL.uploaded"
+	write_include_log "$DEPLOYED_SHA1" "$TMP_INCLUDE_KNOWN.kept"
+}
+
+# Call this when the server has the new commit id.
+finish_include_log() {
+	[ -f "$TMP_INCLUDE_LOCAL" ] || return
+	write_include_log "$LOCAL_SHA1" "$TMP_INCLUDE_KNOWN.kept" "$TMP_INCLUDE_LOCAL.uploaded"
+}
+
+# Replaces the lines of this remote in the log.
+#
+# $1 - commit on the server
+# $2... - files with lines of <hash><tab><path>
+write_include_log() {
+	[ $DRY_RUN -ne 1 ] || return
+	local remote="$(include_log_remote)" commit="$1"
+	shift
+	{
+		[ ! -f "$INCLUDE_LOG_FILE" ] || REMOTE="$remote" awk '$1 != ENVIRON["REMOTE"]' "$INCLUDE_LOG_FILE"
+		cat "$@" | PREFIX="$remote $commit " awk '{ print ENVIRON["PREFIX"] $0 }'
+	} > "$TMP_DIR/include_log"
+	[ -s "$TMP_DIR/include_log" ] || [ -f "$INCLUDE_LOG_FILE" ] || return
+	cat "$TMP_DIR/include_log" > "$INCLUDE_LOG_FILE" || print_info "Could not write $INCLUDE_LOG_FILE."
 }
 
 filter_ignore_files() {
@@ -1255,6 +1341,9 @@ set_tmp() {
 	TMP_GITFTP_UPLOAD="$TMP_DIR/upload_tmp"
 	TMP_GITFTP_DELETE="$TMP_DIR/delete_tmp"
 	TMP_GITFTP_INCLUDE="$TMP_DIR/include_tmp"
+	TMP_INCLUDE_PATHS="$TMP_DIR/include_paths"
+	TMP_INCLUDE_LOCAL="$TMP_DIR/include_local"
+	TMP_INCLUDE_KNOWN="$TMP_DIR/include_known"
 }
 
 set_remotes() {
@@ -1379,7 +1468,7 @@ download_remote_updates () {
 	if [ -f '.git-ftp-ignore' ]; then
 		ignore="$(grep -v '^#' .git-ftp-ignore | awk 'NF' | sed 's/^\(.*\)$/--exclude-glob "\1" /' | tr -d '\r\n') "
 	fi
-	ignore+="--exclude=^\.git/ --exclude=^\.git-ftp\.log --exclude=^\.git-ftp-ignore"
+	ignore+="--exclude=^\.git/ --exclude=^\.git-ftp\.log --exclude=^\.git-ftp-ignore --exclude=^\.git-ftp-include\.log"
 
 	handle_lftp_settings
 	
@@ -1511,8 +1600,10 @@ action_init() {
 	set_changed_files
 	pre_push_hook
 	remote_lock
+	start_include_log
 	handle_file_sync
 	upload_local_sha1
+	finish_include_log
 	release_remote_lock
 	post_push_hook
 	unset_branch
@@ -1529,8 +1620,10 @@ action_push() {
 	set_changed_files
 	pre_push_hook
 	remote_lock
+	start_include_log
 	handle_file_sync
 	upload_local_sha1
+	finish_include_log
 	release_remote_lock
 	post_push_hook
 	unset_branch
@@ -1685,7 +1778,7 @@ check_is_dirty_repository() {
 }
 
 check_for_untracked_files() {
-	[ $(git status --porcelain | wc -l) -ne 0 ] && print_error_and_die "Dirty repository: Having untracked files. Exiting..." $ERROR_GIT
+	[ $(git status --porcelain | grep -v -x -F "?? $INCLUDE_LOG_FILE" | wc -l) -ne 0 ] && print_error_and_die "Dirty repository: Having untracked files. Exiting..." $ERROR_GIT
 }
 
 check_lftp_available() {

@@ -673,6 +673,121 @@ test_include_directory_always() {
 	assertFalse 'unversioned-not-included/file.txt was uploaded' "remote_file_exists 'unversioned-not-included/file.txt'"
 }
 
+assert_output_contains() {
+	assertTrue "'$2' not found in: $1" "[ '$(echo "$1" | grep -c -F "$2")' -gt 0 ]"
+}
+
+# Creates an ignored vendor folder that is uploaded with composer.lock
+setup_vendor() {
+	mkdir -p vendor/a vendor/b
+	echo 'a1' > vendor/a/a.php
+	echo 'b1' > vendor/b/b.php
+	echo 'b1' > 'vendor/b/with space é.php'
+	echo 'lock 1' > composer.lock
+	echo 'vendor/:composer.lock' > .git-ftp-include
+	printf 'vendor/\n.git-ftp-include.log\n' > .gitignore
+	git add .
+	git commit -m 'vendor setup' -q
+}
+
+change_lock() {
+	echo "lock $1" > composer.lock
+	git commit -a -m "lock $1" -q
+}
+
+test_include_uploads_only_changed_files() {
+	setup_vendor
+	$GIT_FTP init -n
+	echo 'a2' > vendor/a/a.php
+	echo 'new' > vendor/b/new.php
+	change_lock 2
+	push="$($GIT_FTP push)"
+	assert_output_contains "$push" 'Skipping 2 unchanged included files.'
+	assert_output_contains "$push" '3 files to sync:'
+	assertEquals 'a2' "$(remote_content 'vendor/a/a.php')"
+	assertEquals 'new' "$(remote_content 'vendor/b/new.php')"
+	# A push without the trigger keeps the log usable
+	echo 'other' > 'test 1.txt'
+	git commit -a -m 'other' -q
+	$GIT_FTP push -n
+	change_lock 3
+	assert_output_contains "$($GIT_FTP push)" 'Skipping 4 unchanged included files.'
+	assertEquals 'URL in the log' 0 "$(grep -c "$GIT_PROJECT_NAME" .git-ftp-include.log)"
+}
+
+test_include_takes_all_files_if_server_has_other_commit() {
+	setup_vendor
+	$GIT_FTP init -n
+	git commit --allow-empty -m 'deployed by somebody else' -q
+	$GIT_FTP catchup -n
+	change_lock 2
+	assert_output_contains "$($GIT_FTP push)" '4 files to sync:'
+}
+
+test_include_takes_all_files_with_all_and_for_other_remotes() {
+	setup_vendor
+	$GIT_FTP init -n
+	change_lock 2
+	assertEquals 'skipped with --all' 0 "$($GIT_FTP push --all | grep -c Skipping)"
+	change_lock 3
+	assertEquals 'skipped for a new remote' 0 "$($GIT_FTP/other init | grep -c Skipping)"
+	assertEquals 'b1' "$(remote_content 'other/vendor/b/b.php')"
+	assert_output_contains "$($GIT_FTP push)" 'Skipping 3 unchanged included files.'
+}
+
+# After a failure, nobody knows which content the server has. Going back to the
+# old content must upload the file again.
+test_include_uploads_again_after_failure() {
+	skip_without_local_server
+	setup_vendor
+	$GIT_FTP init -n
+	echo 'a2' > vendor/a/a.php
+	echo 'x' > vendor/b/denied.php
+	change_lock 2
+	$GIT_FTP push -n > /dev/null 2>&1
+	assertEquals 4 $?
+	assertEquals 'a2' "$(remote_content 'vendor/a/a.php')"
+	rm vendor/b/denied.php
+	echo 'a1' > vendor/a/a.php
+	change_lock 3
+	assert_output_contains "$($GIT_FTP push)" 'Skipping 2 unchanged included files.'
+	assertEquals 'a1' "$(remote_content 'vendor/a/a.php')"
+}
+
+test_include_dry_run_keeps_log() {
+	setup_vendor
+	$GIT_FTP init -n
+	before="$(cat .git-ftp-include.log)"
+	echo 'a2' > vendor/a/a.php
+	change_lock 2
+	assert_output_contains "$($GIT_FTP push --dry-run)" 'Skipping 2 unchanged included files.'
+	assertEquals 'log changed' "$before" "$(cat .git-ftp-include.log)"
+	$GIT_FTP push -n
+	assertEquals 'a2' "$(remote_content 'vendor/a/a.php')"
+}
+
+# The log is untracked if it is not in .gitignore
+test_include_log_does_not_make_repository_dirty() {
+	add_submodule 'sub'
+	cd sub
+	setup_vendor
+	echo 'vendor/' > .gitignore
+	git commit -a -m 'log not ignored' -q
+	cd ..
+	git commit -a -m 'submodule' -q
+	$GIT_FTP init -n
+	assertTrue 'no log' "[ -f sub/.git-ftp-include.log ]"
+	git commit --allow-empty -m 'next' -q
+	$GIT_FTP push -n
+	assertEquals 'push failed' 0 $?
+	skip_without lftp
+	cd sub
+	$GIT_FTP/sub download -n
+	assertEquals 'download failed' 0 $?
+	assertTrue 'log deleted' "[ -f .git-ftp-include.log ]"
+	cd ..
+}
+
 test_include_whitespace_init() {
 	echo 'unversioned' > unversioned.txt
 	echo 'unversioned.txt' >> .gitignore

@@ -4,6 +4,7 @@ Unreleased
 * Do not run the post-ftp-push hook with `--dry-run`
 * Reject unknown options instead of using them as the URL
 * Fix the upload if a file was replaced by a folder with the same name
+* Fix the host name and the date in the message of `--lock` on macOS
 
 Version 1.8.0
 =============

@@ -1576,6 +1576,21 @@ test_post_push_no_fail() {
 	assertEquals 0 $rtrn
 }
 
+# hostname and date of macOS do not know long options
+test_lock_message_without_gnu_tools() {
+	skip_without_local_server
+	for tool in hostname date; do
+		stub_command $tool "case \"\$*\" in *--*) echo 'illegal option -- -' >&2; exit 1 ;; esac; exec $(command -v $tool) \"\$@\""
+	done
+	echo 'new' > 'denied.txt'
+	git add .
+	git commit -m 'upload fails and leaves the lock' -q
+	out="$(with_stubs $GIT_FTP init -n --lock 2>&1)"
+	assertEquals 'errors' 0 "$(echo "$out" | grep -c 'illegal option')"
+	lock="$(remote_content git-ftp.lck | tail -n 1)"
+	assertTrue "lock message: $lock" "echo '$lock' | grep -qE '@[^ ]+ on [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} UTC$'"
+}
+
 test_file_becomes_folder() {
 	mkdir -p dist/sub
 	echo 'file' > 'dist/my thing'

@@ -746,7 +746,8 @@ remote_lock() {
 	[ $ENABLE_REMOTE_LCK -ne 1 ] && return
 	[ $FORCE -ne 1 ] && check_remote_lock
 
-	local LCK_MESSAGE="${USER}@$(hostname --fqdn) on $(date --utc --rfc-2822)"
+	# Only options that macOS knows, too
+	local LCK_MESSAGE="${USER}@$(hostname -f 2> /dev/null || hostname) on $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
 	write_log "Remote locking $LCK_MESSAGE."
 	if [ $DRY_RUN -ne 1 ]; then

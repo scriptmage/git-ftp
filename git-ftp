@@ -679,6 +679,7 @@ fire_delete_buffer() {
 	if [ $? -ne 0 ]; then
 		write_log "WARNING: Some files and/or directories could not be deleted."
 	fi
+	rm -f "$TMP_CURL_DELETE_FILE"
 }
 
 get_file_content() {
@@ -1066,6 +1067,9 @@ handle_file_sync() {
 	TOTAL_ITEMS=$((TOTAL_ITEMS+0)) # trims whitespaces produced by wc
 	print_info "$TOTAL_ITEMS file$([ $TOTAL_ITEMS -ne 1 ] && echo 's') to sync:"
 
+	split_deletions
+	sync_deletions "$TMP_GITFTP_DELETE.first"
+
 	while IFS= read -r -d '' FILE_NAME; do
 		(( DONE_ITEMS++ ))
 		print_info "[$DONE_ITEMS of $TOTAL_ITEMS] Buffered for upload '$FILE_NAME'."
@@ -1077,6 +1081,36 @@ handle_file_sync() {
 	done < "$TMP_GITFTP_UPLOAD"
 	fire_upload_buffer
 
+	sync_deletions "$TMP_GITFTP_DELETE.last"
+}
+
+# A file that became a folder must be deleted before the upload can create the
+# folder. Everything else is deleted after the upload, so that a failed upload
+# removes as little as possible.
+split_deletions() {
+	local file replaced
+	# The deleted paths that are a parent folder of an uploaded file
+	tr '\0' '\n' < "$TMP_GITFTP_UPLOAD" > "$TMP_DIR/upload_lines"
+	replaced=$'\n'"$(tr '\0' '\n' < "$TMP_GITFTP_DELETE" | awk '
+		FILENAME == ARGV[1] {
+			count = split($0, part, "/")
+			folder = part[1]
+			for (i = 2; i <= count; i++) { folders[folder]; folder = folder "/" part[i] }
+			next
+		}
+		$0 in folders' "$TMP_DIR/upload_lines" -)"$'\n'
+
+	: > "$TMP_GITFTP_DELETE.first"
+	while IFS= read -r -d '' file; do
+		case "$replaced" in
+			*$'\n'"$file"$'\n'*) printf '%s\0' "$file" >> "$TMP_GITFTP_DELETE.first" ;;
+			*) printf '%s\0' "$file" ;;
+		esac
+	done < "$TMP_GITFTP_DELETE" > "$TMP_GITFTP_DELETE.last"
+}
+
+# Deletes the files of a list. Counts with the variables of handle_file_sync.
+sync_deletions() {
 	while IFS= read -r -d '' FILE_NAME; do
 		(( DONE_ITEMS++ ))
 		print_info "[$DONE_ITEMS of $TOTAL_ITEMS] Buffered for delete '$FILE_NAME'."
@@ -1084,7 +1118,7 @@ handle_file_sync() {
 			local file="${FILE_NAME#$SYNCROOT}"
 			delete_file_buffered "$file"
 		fi
-	done < "$TMP_GITFTP_DELETE"
+	done < "$1"
 	fire_delete_buffer
 }
 

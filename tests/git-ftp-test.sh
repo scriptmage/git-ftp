@@ -1576,6 +1576,30 @@ test_post_push_no_fail() {
 	assertEquals 0 $rtrn
 }
 
+test_file_becomes_folder() {
+	mkdir -p dist/sub
+	echo 'file' > 'dist/my thing'
+	echo 'file' > dist/sub/deep
+	echo 'file' > dist/other
+	git add .
+	git commit -m 'files' -q
+	$GIT_FTP init -n --syncroot dist
+	git rm -q 'dist/my thing' dist/sub/deep dist/other
+	mkdir -p 'dist/my thing' dist/sub/deep/er
+	echo 'new 1' > 'dist/my thing/file'
+	echo 'new 2' > dist/sub/deep/er/file
+	git add .
+	git commit -m 'folders' -q
+	push="$($GIT_FTP push --syncroot dist)"
+	assertEquals 0 $?
+	assertEquals 'new 1' "$(remote_content 'my thing/file')"
+	assertEquals 'new 2' "$(remote_content 'sub/deep/er/file')"
+	assertFalse 'other file not deleted' "remote_file_exists 'other'"
+	assert_output_contains "$push" "[5 of 5] Buffered for delete 'dist/other'."
+	# Only the conflicts are deleted before the upload
+	assertEquals 'Deleting Uploading Deleting' "$(echo "$push" | grep -o '^Deleting\|^Uploading' | tr '\n' ' ' | sed 's/ $//')"
+}
+
 test_unknown_option() {
 	git config git-ftp.url "$GIT_FTP_URL"
 	for option in --wrong-option --wrong=value -w; do

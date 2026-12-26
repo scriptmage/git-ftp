@@ -3,6 +3,7 @@ Unreleased
 
 * Do not run the post-ftp-push hook with `--dry-run`
 * Reject unknown options instead of using them as the URL
+* Fix the upload if a file was replaced by a folder with the same name
 
 Version 1.8.0
 =============

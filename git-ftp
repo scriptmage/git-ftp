@@ -25,7 +25,7 @@ readonly DEFAULT_PROTOCOL="ftp"
 readonly REMOTE_LCK_FILE="$(basename "$0").lck"
 readonly SYSTEM="$(uname)"
 readonly INCLUDE_LOG_FILE=".git-ftp-include.log"
-readonly VERSION='1.7.0'
+readonly VERSION='1.8.0'
 
 # ------------------------------------------------------------
 # Defaults

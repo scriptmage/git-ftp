@@ -1,4 +1,4 @@
-Unreleased
+Version 1.8.0
 =============
 
 * Skip unchanged files of `.git-ftp-include` lines like `vendor/:composer.lock`. The new file `.git-ftp-include.log` stores what was uploaded

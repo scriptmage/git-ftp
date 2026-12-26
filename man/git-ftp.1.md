@@ -1,8 +1,8 @@
-% GIT-FTP(1) Git-ftp 1.7.0
+% GIT-FTP(1) Git-ftp 1.8.0
 %
-% 2026-12-25
+% 2026-12-26
 
-This is the manual for version 1.7.0.
+This is the manual for version 1.8.0.
 Please consider the [changelog](../CHANGELOG.md) or select your version from
 the _Branch > Tags_ select above to see the manual for another version.
 

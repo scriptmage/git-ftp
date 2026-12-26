@@ -1576,6 +1576,13 @@ test_post_push_no_fail() {
 	assertEquals 0 $rtrn
 }
 
+test_post_push_not_on_dry_run() {
+	printf '#!/bin/sh\necho "post hook"\n' > .git/hooks/post-ftp-push
+	chmod +x .git/hooks/post-ftp-push
+	assertEquals 'hook called on dry run' 0 "$($GIT_FTP init --dry-run | grep -c 'post hook')"
+	assertEquals 'hook not called' 1 "$($GIT_FTP init | grep -c 'post hook')"
+}
+
 test_post_push_fail() {
 	hook=".git/hooks/post-ftp-push"
 	echo 'exit 99' > "$hook"

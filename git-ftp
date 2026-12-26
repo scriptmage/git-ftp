@@ -724,7 +724,7 @@ post_push_hook() {
 	fi
 	local hook="$hooks_dir/post-ftp-push"
 
-	if [ "$EXECUTE_POST_HOOKS" -eq 1 -a -e "$hook" ]; then
+	if [ "$EXECUTE_POST_HOOKS" -eq 1 -a "$DRY_RUN" -ne 1 -a -e "$hook" ]; then
 		local scope="${SCOPE:-$REMOTE_HOST}"
 		local url="$REMOTE_BASE_URL_DISPLAY/$REMOTE_PATH"
 		write_log "Trigger post-ftp-push hook with: $scope, $url, $LOCAL_SHA1, $PREV_DEPLOYED_SHA1"

@@ -1,3 +1,8 @@
+Unreleased
+=============
+
+* Do not run the post-ftp-push hook with `--dry-run`
+
 Version 1.8.0
 =============
 

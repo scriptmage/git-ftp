@@ -2,6 +2,7 @@ Unreleased
 =============
 
 * Do not run the post-ftp-push hook with `--dry-run`
+* Reject unknown options instead of using them as the URL
 
 Version 1.8.0
 =============

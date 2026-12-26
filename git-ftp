@@ -2037,6 +2037,10 @@ do
 			shift $OPTION_SHIFT
 			CURL_PROXY="$OPTION_VALUE"
 			;;
+		-*)
+			# Without this, a mistyped option is taken as the URL
+			print_error_and_die "Unrecognised option: $1" "$ERROR_MISSING_ARGUMENTS"
+			;;
 		*)
 			# Pass thru anything that may be meant for fetch.
 			if [ -n "$1" ]; then

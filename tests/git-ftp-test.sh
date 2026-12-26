@@ -1576,6 +1576,17 @@ test_post_push_no_fail() {
 	assertEquals 0 $rtrn
 }
 
+test_unknown_option() {
+	git config git-ftp.url "$GIT_FTP_URL"
+	for option in --wrong-option --wrong=value -w; do
+		out="$($GIT_FTP_CMD init $GIT_FTP_USER_ARG $GIT_FTP_PASSWD_ARG $option 2>&1)"
+		assertEquals "$option" $ERROR_MISSING_ARGUMENTS $?
+		assertEquals "fatal: Unrecognised option: $option" "$out"
+		out="$($GIT_FTP_CMD init $GIT_FTP_USER_ARG $GIT_FTP_PASSWD_ARG $option "$GIT_FTP_URL" 2>&1)"
+		assertEquals "$option before the URL" "fatal: Unrecognised option: $option" "$out"
+	done
+}
+
 test_post_push_not_on_dry_run() {
 	printf '#!/bin/sh\necho "post hook"\n' > .git/hooks/post-ftp-push
 	chmod +x .git/hooks/post-ftp-push

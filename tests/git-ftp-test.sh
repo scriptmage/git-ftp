@@ -17,7 +17,7 @@
 # Or you can write it in one line:
 #     TEST_CASES='test_displays_usage' GIT_FTP_PASSWD='s3cr3t' ./git-ftp-test.sh
 
-readonly VERSION='1.6.0'
+readonly VERSION='1.8.1'
 
 # ------------------------------------------------------------
 # Constant Exit Error Codes
@@ -673,6 +673,121 @@ test_include_directory_always() {
 	assertFalse 'unversioned-not-included/file.txt was uploaded' "remote_file_exists 'unversioned-not-included/file.txt'"
 }
 
+assert_output_contains() {
+	assertTrue "'$2' not found in: $1" "[ '$(echo "$1" | grep -c -F "$2")' -gt 0 ]"
+}
+
+# Creates an ignored vendor folder that is uploaded with composer.lock
+setup_vendor() {
+	mkdir -p vendor/a vendor/b
+	echo 'a1' > vendor/a/a.php
+	echo 'b1' > vendor/b/b.php
+	echo 'b1' > 'vendor/b/with space é.php'
+	echo 'lock 1' > composer.lock
+	echo 'vendor/:composer.lock' > .git-ftp-include
+	printf 'vendor/\n.git-ftp-include.log\n' > .gitignore
+	git add .
+	git commit -m 'vendor setup' -q
+}
+
+change_lock() {
+	echo "lock $1" > composer.lock
+	git commit -a -m "lock $1" -q
+}
+
+test_include_uploads_only_changed_files() {
+	setup_vendor
+	$GIT_FTP init -n
+	echo 'a2' > vendor/a/a.php
+	echo 'new' > vendor/b/new.php
+	change_lock 2
+	push="$($GIT_FTP push)"
+	assert_output_contains "$push" 'Skipping 2 unchanged included files.'
+	assert_output_contains "$push" '3 files to sync:'
+	assertEquals 'a2' "$(remote_content 'vendor/a/a.php')"
+	assertEquals 'new' "$(remote_content 'vendor/b/new.php')"
+	# A push without the trigger keeps the log usable
+	echo 'other' > 'test 1.txt'
+	git commit -a -m 'other' -q
+	$GIT_FTP push -n
+	change_lock 3
+	assert_output_contains "$($GIT_FTP push)" 'Skipping 4 unchanged included files.'
+	assertEquals 'URL in the log' 0 "$(grep -c "$GIT_PROJECT_NAME" .git-ftp-include.log)"
+}
+
+test_include_takes_all_files_if_server_has_other_commit() {
+	setup_vendor
+	$GIT_FTP init -n
+	git commit --allow-empty -m 'deployed by somebody else' -q
+	$GIT_FTP catchup -n
+	change_lock 2
+	assert_output_contains "$($GIT_FTP push)" '4 files to sync:'
+}
+
+test_include_takes_all_files_with_all_and_for_other_remotes() {
+	setup_vendor
+	$GIT_FTP init -n
+	change_lock 2
+	assertEquals 'skipped with --all' 0 "$($GIT_FTP push --all | grep -c Skipping)"
+	change_lock 3
+	assertEquals 'skipped for a new remote' 0 "$($GIT_FTP/other init | grep -c Skipping)"
+	assertEquals 'b1' "$(remote_content 'other/vendor/b/b.php')"
+	assert_output_contains "$($GIT_FTP push)" 'Skipping 3 unchanged included files.'
+}
+
+# After a failure, nobody knows which content the server has. Going back to the
+# old content must upload the file again.
+test_include_uploads_again_after_failure() {
+	skip_without_local_server
+	setup_vendor
+	$GIT_FTP init -n
+	echo 'a2' > vendor/a/a.php
+	echo 'x' > vendor/b/denied.php
+	change_lock 2
+	$GIT_FTP push -n > /dev/null 2>&1
+	assertEquals 4 $?
+	assertEquals 'a2' "$(remote_content 'vendor/a/a.php')"
+	rm vendor/b/denied.php
+	echo 'a1' > vendor/a/a.php
+	change_lock 3
+	assert_output_contains "$($GIT_FTP push)" 'Skipping 2 unchanged included files.'
+	assertEquals 'a1' "$(remote_content 'vendor/a/a.php')"
+}
+
+test_include_dry_run_keeps_log() {
+	setup_vendor
+	$GIT_FTP init -n
+	before="$(cat .git-ftp-include.log)"
+	echo 'a2' > vendor/a/a.php
+	change_lock 2
+	assert_output_contains "$($GIT_FTP push --dry-run)" 'Skipping 2 unchanged included files.'
+	assertEquals 'log changed' "$before" "$(cat .git-ftp-include.log)"
+	$GIT_FTP push -n
+	assertEquals 'a2' "$(remote_content 'vendor/a/a.php')"
+}
+
+# The log is untracked if it is not in .gitignore
+test_include_log_does_not_make_repository_dirty() {
+	add_submodule 'sub'
+	cd sub
+	setup_vendor
+	echo 'vendor/' > .gitignore
+	git commit -a -m 'log not ignored' -q
+	cd ..
+	git commit -a -m 'submodule' -q
+	$GIT_FTP init -n
+	assertTrue 'no log' "[ -f sub/.git-ftp-include.log ]"
+	git commit --allow-empty -m 'next' -q
+	$GIT_FTP push -n
+	assertEquals 'push failed' 0 $?
+	skip_without lftp
+	cd sub
+	$GIT_FTP/sub download -n
+	assertEquals 'download failed' 0 $?
+	assertTrue 'log deleted' "[ -f .git-ftp-include.log ]"
+	cd ..
+}
+
 test_include_whitespace_init() {
 	echo 'unversioned' > unversioned.txt
 	echo 'unversioned.txt' >> .gitignore
@@ -1230,7 +1345,7 @@ test_submodule_netrc() {
 	git commit -m 'initial submodule commit' -q
 	cd ..
 	git submodule -q add "/$submodule" > /dev/null
-	echo "machine localhost login $GIT_FTP_USER password $GIT_FTP_PASSWD" > .netrc
+	echo "machine $GIT_FTP_HOST login $GIT_FTP_USER password $GIT_FTP_PASSWD" > .netrc
 	chmod 600 .netrc
 	git add .
 	git commit -m 'adding submodule' -q
@@ -1461,6 +1576,63 @@ test_post_push_no_fail() {
 	assertEquals 0 $rtrn
 }
 
+# hostname and date of macOS do not know long options
+test_lock_message_without_gnu_tools() {
+	skip_without_local_server
+	for tool in hostname date; do
+		stub_command $tool "case \"\$*\" in *--*) echo 'illegal option -- -' >&2; exit 1 ;; esac; exec $(command -v $tool) \"\$@\""
+	done
+	echo 'new' > 'denied.txt'
+	git add .
+	git commit -m 'upload fails and leaves the lock' -q
+	out="$(with_stubs $GIT_FTP init -n --lock 2>&1)"
+	assertEquals 'errors' 0 "$(echo "$out" | grep -c 'illegal option')"
+	lock="$(remote_content git-ftp.lck | tail -n 1)"
+	assertTrue "lock message: $lock" "echo '$lock' | grep -qE '@[^ ]+ on [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} UTC$'"
+}
+
+test_file_becomes_folder() {
+	mkdir -p dist/sub
+	echo 'file' > 'dist/my thing'
+	echo 'file' > dist/sub/deep
+	echo 'file' > dist/other
+	git add .
+	git commit -m 'files' -q
+	$GIT_FTP init -n --syncroot dist
+	git rm -q 'dist/my thing' dist/sub/deep dist/other
+	mkdir -p 'dist/my thing' dist/sub/deep/er
+	echo 'new 1' > 'dist/my thing/file'
+	echo 'new 2' > dist/sub/deep/er/file
+	git add .
+	git commit -m 'folders' -q
+	push="$($GIT_FTP push --syncroot dist)"
+	assertEquals 0 $?
+	assertEquals 'new 1' "$(remote_content 'my thing/file')"
+	assertEquals 'new 2' "$(remote_content 'sub/deep/er/file')"
+	assertFalse 'other file not deleted' "remote_file_exists 'other'"
+	assert_output_contains "$push" "[5 of 5] Buffered for delete 'dist/other'."
+	# Only the conflicts are deleted before the upload
+	assertEquals 'Deleting Uploading Deleting' "$(echo "$push" | grep -o '^Deleting\|^Uploading' | tr '\n' ' ' | sed 's/ $//')"
+}
+
+test_unknown_option() {
+	git config git-ftp.url "$GIT_FTP_URL"
+	for option in --wrong-option --wrong=value -w; do
+		out="$($GIT_FTP_CMD init $GIT_FTP_USER_ARG $GIT_FTP_PASSWD_ARG $option 2>&1)"
+		assertEquals "$option" $ERROR_MISSING_ARGUMENTS $?
+		assertEquals "fatal: Unrecognised option: $option" "$out"
+		out="$($GIT_FTP_CMD init $GIT_FTP_USER_ARG $GIT_FTP_PASSWD_ARG $option "$GIT_FTP_URL" 2>&1)"
+		assertEquals "$option before the URL" "fatal: Unrecognised option: $option" "$out"
+	done
+}
+
+test_post_push_not_on_dry_run() {
+	printf '#!/bin/sh\necho "post hook"\n' > .git/hooks/post-ftp-push
+	chmod +x .git/hooks/post-ftp-push
+	assertEquals 'hook called on dry run' 0 "$($GIT_FTP init --dry-run | grep -c 'post hook')"
+	assertEquals 'hook not called' 1 "$($GIT_FTP init | grep -c 'post hook')"
+}
+
 test_post_push_fail() {
 	hook=".git/hooks/post-ftp-push"
 	echo 'exit 99' > "$hook"
@@ -1468,6 +1640,351 @@ test_post_push_fail() {
 	$GIT_FTP init -n --enable-post-errors
 	rtrn=$?
 	assertEquals $ERROR_HOOK $rtrn
+}
+
+test_failed_upload_before_successful_one() {
+	skip_without_local_server
+	$GIT_FTP init -n
+	deployed="$(remote_content .git-ftp.log)"
+	echo 'new' > 'a denied file.txt'
+	echo 'new' > 'z last file.txt'
+	git add .
+	git commit -m 'two new files' -q
+	$GIT_FTP push > /dev/null 2>&1
+	assertEquals $ERROR_UPLOAD $?
+	assertEquals "$deployed" "$(remote_content .git-ftp.log)"
+}
+
+test_hook_options_keep_next_argument() {
+	for option in --no-verify --no-post-hooks --enable-post-errors; do
+		$GIT_FTP init -n $option --dry-run
+		assertEquals "$option" 0 $?
+		assertRemoteFileMissing 'test 1.txt'
+	done
+}
+
+test_branch_option() {
+	git checkout -q -b other
+	echo 'other' > other.txt
+	git add .
+	git commit -m 'other branch' -q
+	git checkout -q master
+	$GIT_FTP init -n --branch=other
+	assertRemoteFileExists 'other.txt'
+	assertEquals '## master' "$(git status -sb)"
+	$GIT_FTP push -n -b master
+	assertRemoteFileMissing 'other.txt'
+}
+
+# Creates a fake command that is found before the real one.
+#
+# $1 - command name
+# $2 - shell code to run instead
+stub_command() {
+	mkdir -p "$GIT_PROJECT_PATH/.git/stubs"
+	printf '#!/usr/bin/env bash\n%s\n' "$2" > "$GIT_PROJECT_PATH/.git/stubs/$1"
+	chmod +x "$GIT_PROJECT_PATH/.git/stubs/$1"
+}
+
+with_stubs() {
+	PATH="$GIT_PROJECT_PATH/.git/stubs:$PATH" "$@"
+}
+
+test_uninstall_man_keeps_other_pages() {
+	stub_command mandb 'exit 0'
+	mkdir man1
+	touch man1/git-ftp.1 man1/other.1
+	with_stubs make -s -C "$(dirname "$TESTDIR")" uninstall-man mandir="$GIT_PROJECT_PATH/man1"
+	assertEquals 0 $?
+	assertFalse 'git-ftp.1 still exists' "[ -e man1/git-ftp.1 ]"
+	assertTrue 'other.1 was deleted' "[ -e man1/other.1 ]"
+}
+
+test_ftpes_requires_encryption() {
+	skip_without_local_server
+	user="ftpes-$GIT_PROJECT_NAME"
+	$GIT_FTP_CMD init -u "$user" -p secret "ftpes://$GIT_FTP_HOST$GIT_FTP_PORT/$REMOTE_PATH" > /dev/null 2>&1
+	assertEquals $ERROR_UPLOAD $?
+	assertFalse 'login sent without encryption' "grep '$user' '$GIT_FTP_SERVER_LOG'"
+}
+
+test_deployed_sha1_is_no_git_option() {
+	target="$GIT_PROJECT_PATH/.git/written-by-server"
+	echo "--output=$target" | $CURL -s --ftp-create-dirs -T - "$CURL_URL/.git-ftp.log"
+	for action in 'push -f' show log pull; do
+		$GIT_FTP $action > /dev/null 2>&1
+		assertEquals "$action" $ERROR_DOWNLOAD $?
+		assertFalse "$action wrote a file" "[ -e '$target' ]"
+	done
+}
+
+# A translated Git prints another message if there is nothing to stash.
+test_pull_keeps_old_stash_with_translated_git() {
+	skip_without lftp
+	stub_command git "
+		if [ \"\$1 \$2\" = 'stash -u' ] && [ \"\$LC_ALL\" != C ]; then
+			$(command -v git) \"\$@\" | sed 's/No local changes to save/Keine lokalen Aenderungen/'
+			exit
+		fi
+		exec $(command -v git) \"\$@\""
+	$GIT_FTP init -n
+	echo 'old work' > old.txt
+	git stash -u -q
+	with_stubs $GIT_FTP pull > /dev/null 2>&1
+	assertEquals 0 $?
+	assertFalse 'old stash was applied' "[ -e old.txt ]"
+	assertEquals 1 "$(git stash list | wc -l | tr -d ' ')"
+}
+
+test_pull_unknown_commit() {
+	skip_without lftp
+	unknown='1234567890123456789012345678901234567890'
+	echo "$unknown" | $CURL -s --ftp-create-dirs -T - "$CURL_URL/.git-ftp.log"
+	$GIT_FTP pull > /dev/null 2>&1
+	assertEquals $ERROR_GIT $?
+	assertTrue 'local file deleted' "[ -e 'test 1.txt' ]"
+	assertEquals 'commit added' 1 "$(git log --oneline | wc -l | tr -d ' ')"
+	assertEquals "$unknown" "$(remote_content .git-ftp.log)"
+}
+
+test_failed_download() {
+	skip_without lftp
+	stub_command lftp 'echo partial > partial.txt; exit 1'
+	$GIT_FTP init -n
+	deployed="$(remote_content .git-ftp.log)"
+	git commit --allow-empty -m 'not deployed' -q
+	echo 'mine' > untracked.txt
+	with_stubs $GIT_FTP pull > /dev/null 2>&1
+	assertEquals pull $ERROR_DOWNLOAD $?
+	assertEquals "$deployed" "$(remote_content .git-ftp.log)"
+	assertEquals '## master ?? untracked.txt' "$(echo $(git status -sb))"
+	assertEquals '' "$(git stash list)"
+	rm untracked.txt
+	with_stubs $GIT_FTP download > /dev/null 2>&1
+	assertEquals download $ERROR_DOWNLOAD $?
+	git clean -qfd
+	$GIT_FTP download --remote-root missing > /dev/null 2>&1
+	assertEquals 'missing remote folder' $ERROR_DOWNLOAD $?
+	assertTrue 'local file deleted' "[ -e 'test 1.txt' ]"
+	$CURL -s -Q "-*DELE $REMOTE_PATH/.git-ftp.log" "$REMOTE_BASE_URL" > /dev/null
+	with_stubs $GIT_FTP snapshot > /dev/null 2>&1
+	assertEquals snapshot $ERROR_DOWNLOAD $?
+}
+
+# There is no SFTP server for the tests. This checks the commands for curl.
+test_sftp_delete_command() {
+	stub_command curl "
+		[ \"\$1\" = --version ] && exec $(command -v curl) --version
+		while [ \$# -gt 0 ]; do
+			[ \"\$1\" = -K ] && grep -e -Q \"\$2\" >> '$GIT_PROJECT_PATH/.git/commands'
+			[ \"\$1\" = -Q ] && echo \"\$2\" >> '$GIT_PROJECT_PATH/.git/commands'
+			shift
+		done"
+	$CURL --version | grep '^Protocols:' | grep -qw sftp || startSkipping
+	git rm -q 'test 1.txt'
+	git commit -m 'delete' -q
+	with_stubs $GIT_FTP_CMD push -n -l -u me -p secret -c HEAD~1 "sftp://example.invalid/www" > /dev/null
+	assertEquals 0 $?
+	assertEquals '-Q "*rm \"/www/test 1.txt\""
+*rm "/www/git-ftp.lck"' "$(cat .git/commands)"
+}
+
+test_lock_allows_retry_of_same_commit() {
+	skip_without_local_server
+	echo 'new' > 'denied.txt'
+	git add .
+	git commit -m 'upload fails' -q
+	$GIT_FTP init -n --lock > /dev/null 2>&1
+	assertEquals 'first try' $ERROR_UPLOAD $?
+	$GIT_FTP init -n --lock > /dev/null 2>&1
+	assertEquals 'second try' $ERROR_UPLOAD $?
+
+	git rm -q denied.txt
+	git commit -m 'another commit' -q
+	$GIT_FTP init -n --lock > /dev/null 2>&1
+	assertEquals 'another commit' $ERROR_REMOTE_LOCKED $?
+}
+
+test_file_with_url_and_quote_characters() {
+	mkdir special
+	for name in '50%20off.txt' '100%.txt' 'what?.txt' 'say "hi".txt' 'back\slash.txt' 'a[1]{b}.txt'; do
+		echo 'content' > "special/$name"
+	done
+	git add .
+	git commit -m 'special names' -q
+	$GIT_FTP init -n
+	assertEquals 0 $?
+	assertEquals "$(ls -A special)" "$($CURL -s -l "$CURL_URL/special/" | tr -d '\r')"
+	git rm -q -r special
+	git commit -m 'delete' -q
+	$GIT_FTP push -n
+	assertEquals '' "$($CURL -s -l "$CURL_URL/special/")"
+}
+
+test_password_with_special_characters() {
+	skip_without_local_server
+	password="$GIT_PROJECT_NAME é€ \\n%"
+	LC_ALL=C.UTF-8 $GIT_FTP_CMD init -u test -p "$password" "$GIT_FTP_URL" > /dev/null 2>&1
+	assertTrue 'option' "grep -qxF 'PASS $password' '$GIT_FTP_SERVER_LOG'"
+	password="ask $password"
+	printf '%s\n' "$password" | LC_ALL=C.UTF-8 $GIT_FTP_CMD init -u test -P "$GIT_FTP_URL" > /dev/null 2>&1
+	assertTrue 'prompt' "grep -qxF 'PASS $password' '$GIT_FTP_SERVER_LOG'"
+}
+
+# $1 - path of the new submodule
+add_submodule() {
+	mkdir -p "$1"
+	(
+		cd "$1"
+		echo 'content' > file.txt
+		git init -q
+		git add .
+		git commit -m 'initial submodule commit' -q
+	)
+	git submodule -q add "./$1" "$1" > /dev/null
+	git commit -m "adding submodule $1" -q
+}
+
+test_several_submodules() {
+	add_submodule 'dist/one'
+	add_submodule 'dist/my lib'
+	$GIT_FTP catchup -n --syncroot dist
+	assertEquals 0 $?
+	assertRemoteFileExists 'one/.git-ftp.log'
+	assertRemoteFileExists 'my lib/.git-ftp.log'
+
+	(cd 'dist/my lib' && echo 'new' > new.txt && git add . && git commit -m 'new file' -q)
+	git commit -a -m 'update submodule' -q
+	$GIT_FTP push -n --syncroot dist
+	assertEquals 0 $?
+	assertRemoteFileExists 'my lib/new.txt'
+}
+
+test_failure_restores_branch() {
+	git checkout -q -b other
+	echo 'new' > denied.txt
+	git add .
+	git commit -m 'upload fails' -q
+	git checkout -q master
+
+	$GIT_FTP init -n -b missing-branch 2> /dev/null
+	assertEquals 'missing branch' $ERROR_GIT $?
+
+	echo 'exit 1' > .git/hooks/pre-ftp-push
+	chmod +x .git/hooks/pre-ftp-push
+	$GIT_FTP init -n -b other
+	assertEquals 'hook' $ERROR_HOOK $?
+	assertEquals 'hook' '## master' "$(git status -sb)"
+	rm .git/hooks/pre-ftp-push
+
+	skip_without_local_server
+	mkdir .git/tmp
+	TMPDIR="$GIT_PROJECT_PATH/.git/tmp" $GIT_FTP init -n -b other > /dev/null 2>&1
+	assertEquals 'upload' $ERROR_UPLOAD $?
+	assertEquals 'upload' '## master' "$(git status -sb)"
+	assertEquals 'temporary files' '' "$(ls .git/tmp)"
+}
+
+test_run_from_subdirectory() {
+	add_submodule 'dist/lib'
+	git config -f .git-ftp-config git-ftp.syncroot dist
+	git config -f .git-ftp-config git-ftp.deployedsha1file deployed.txt
+	git add .
+	git commit -m 'config file' -q
+	cd 'dir 1'
+	$GIT_FTP init -n
+	assertEquals 0 $?
+	cd ..
+	assertRemoteFileExists 'deployed.txt'
+	assertRemoteFileExists 'lib/file.txt'
+	assertRemoteFileMissing 'test 1.txt'
+}
+
+test_password_not_in_process_list() {
+	skip_without lftp
+	for tool in curl lftp; do
+		stub_command $tool "
+			ps -ww -eo args= | grep '$GIT_PROJECT_NAME' | grep '[:, ]$GIT_FTP_PASSWD' >> '$GIT_PROJECT_PATH/.git/leaks'
+			echo $tool >> '$GIT_PROJECT_PATH/.git/calls'
+			exec $(command -v $tool) \"\$@\""
+	done
+	git config git-ftp.user "$GIT_FTP_USER"
+	git config git-ftp.password "$GIT_FTP_PASSWD"
+	add_submodule 'sub'
+	for action in 'init --lock' catchup show pull; do
+		with_stubs $GIT_FTP_CMD $action "$GIT_FTP_URL" > /dev/null 2>&1
+		assertEquals "$action" 0 $?
+	done
+	git rm -q 'test 1.txt'
+	git commit -m 'delete' -q
+	with_stubs $GIT_FTP_CMD push -n "$GIT_FTP_URL"
+	assertEquals 'curl lftp' "$(echo $(sort -u .git/calls))"
+	assertEquals '' "$(cat .git/leaks)"
+}
+
+test_interrupt_removes_temporary_files() {
+	stub_command curl "
+		[ \"\$1\" = --version ] && exec $(command -v curl) --version
+		ls '$GIT_PROJECT_PATH/.git/tmp' >> '$GIT_PROJECT_PATH/.git/seen'
+		kill -s \$SIGNAL \$PPID"
+	mkdir .git/tmp
+	for SIGNAL in INT TERM; do
+		export SIGNAL
+		TMPDIR="$GIT_PROJECT_PATH/.git/tmp" with_stubs $GIT_FTP show > /dev/null 2>&1
+		assertTrue "$SIGNAL: no temporary files seen" "[ -s .git/seen ]"
+		assertEquals "$SIGNAL" '' "$(ls .git/tmp)"
+		rm .git/seen
+	done
+}
+
+test_push_link_replaced_by_file() {
+	ln -s 'test 1.txt' page.txt
+	git add .
+	git commit -m 'link' -q
+	$GIT_FTP init -n
+	rm page.txt
+	echo 'a real file' > page.txt
+	git add .
+	git commit -m 'file' -q
+	$GIT_FTP push -n
+	assertEquals 'a real file' "$(remote_content page.txt)"
+}
+
+test_options_with_value() {
+	for option in -b --branch --syncroot -c --commit -p --passwd --password-command --cacert --key --pubkey --remote-root -x --proxy; do
+		$GIT_FTP_CMD init $option 2> /dev/null
+		assertEquals "$option without value" $ERROR_MISSING_ARGUMENTS $?
+		$GIT_FTP_CMD init $option --dry-run 2> /dev/null
+		assertEquals "$option before another option" $ERROR_MISSING_ARGUMENTS $?
+	done
+	$GIT_FTP_CMD init -n --user="$GIT_FTP_USER" --passwd="$GIT_FTP_PASSWD" --key=a=b --pubkey=c \
+		--cacert=d --syncroot='dir 1' --remote-root="$REMOTE_PATH" "$REMOTE_BASE_URL"
+	assertEquals 0 $?
+	assertRemoteFileExists 'test 1.txt'
+	assertRemoteFileMissing 'test 2.txt'
+}
+
+test_keychain_option() {
+	stub_command uname 'echo Darwin'
+	stub_command security "echo \"\$@\" > '$GIT_PROJECT_PATH/.git/security'; echo 'password: \"$GIT_FTP_PASSWD\"' >&2"
+	with_stubs $GIT_FTP_CMD init -n -u "$GIT_FTP_USER" -k account@keyhost "$GIT_FTP_URL"
+	assertEquals 0 $?
+	assertEquals 'find-internet-password -a account -s keyhost -g' "$(cat .git/security)"
+}
+
+test_options_override_boolean_config() {
+	git config git-ftp.insecure 0
+	git config git-ftp.disable-epsv 0
+	out="$($GIT_FTP init -v --insecure --disable-epsv 2> /dev/null)"
+	assertTrue 'insecure' "echo \"$out\" | grep -q \"Insecure is '1'\""
+	assertTrue 'disable-epsv' "echo \"$out\" | grep -q \"Disable EPSV is '1'\""
+}
+
+test_add_scope_without_protocol() {
+	$GIT_FTP_CMD add-scope testing 'john:pw@example.com/www'
+	assertEquals 'example.com/www' "$(git config git-ftp.testing.url)"
+	assertEquals 'john' "$(git config git-ftp.testing.user)"
+	assertEquals 'pw' "$(git config git-ftp.testing.password)"
 }
 
 disabled_test_file_named_dash() {
@@ -1482,14 +1999,27 @@ disabled_test_file_named_dash() {
 
 remote_file_exists() {
 	local file="$1"
-	$CURL "$CURL_URL/${file// /%20}" --head > /dev/null
+	$CURL "$CURL_URL/$(encode_spaces "$file")" --head > /dev/null
+}
+
+remote_content() {
+	$CURL -s "$CURL_URL/$(encode_spaces "$1")"
+}
+
+# Some tests need the faults or the command log of tests/ftpserver.py
+skip_without_local_server() {
+	[ -n "$GIT_FTP_SERVER_LOG" ] || startSkipping
+}
+
+encode_spaces() {
+	echo "$1" | sed 's/ /%20/g'
 }
 
 remote_file_equals() {
 	local file="$1"
 	local remote="$2"
 	[ -z "$remote" ] && remote="$file"
-	$CURL -s "$CURL_URL/${remote// /%20}" | diff - -- "$file" > /dev/null
+	$CURL -s "$CURL_URL/$(encode_spaces "$remote")" | diff - -- "$file" > /dev/null
 }
 
 assertRemoteFileExists() {

@@ -24,7 +24,8 @@
 readonly DEFAULT_PROTOCOL="ftp"
 readonly REMOTE_LCK_FILE="$(basename "$0").lck"
 readonly SYSTEM="$(uname)"
-readonly VERSION='1.6.0'
+readonly INCLUDE_LOG_FILE=".git-ftp-include.log"
+readonly VERSION='1.8.1'
 
 # ------------------------------------------------------------
 # Defaults
@@ -33,18 +34,18 @@ URL=""
 REMOTE_PROTOCOL=""
 REMOTE_HOST=""
 REMOTE_USER=""
-REMOTE_PASSWD=""
+# Set by git-ftp itself when it handles a submodule, see run_in_submodule
+REMOTE_PASSWD="$GIT_FTP_SUBMODULE_PASSWD"
+unset GIT_FTP_SUBMODULE_PASSWD
 REMOTE_BASE_URL=""
 REMOTE_BASE_URL_DISPLAY=""
 REMOTE_ROOT=""
 REMOTE_PATH=""
 REMOTE_CACERT=""
-REMOTE_DELETE_CMD="-*DELE "
 REMOTE_CMD_OPTIONS=("-s")
 LFTP_OPTIONS=""
 ACTION=""
 LOG_CACHE=""
-ERROR_LOG=""
 BRANCH=""
 CURRENT_BRANCH=""
 SCOPE=""
@@ -65,13 +66,22 @@ LFTP_COMMAND_SETTINGS=""
 TMP_DIR=""
 TMP_CURL_UPLOAD_FILE=""
 TMP_CURL_DELETE_FILE=""
+TMP_CURL_URL_FILE=""
+TMP_LFTP_FILE=""
 TMP_GITFTP_UPLOAD=""
 TMP_GITFTP_DELETE=""
 TMP_GITFTP_INCLUDE=""
+TMP_INCLUDE_PATHS=""
+TMP_INCLUDE_LOCAL=""
+TMP_INCLUDE_KNOWN=""
 declare -a CURL_ARGS
-declare -a GIT_SUBMODULES
+declare -a UPLOAD_FILES
+GIT_SUBMODULES=""
 declare -i VERBOSE=0
+# Only -v prints the cached log, so it is needed until all options are read
+declare -i CACHE_LOG=1
 declare -i IGNORE_DEPLOYED=0
+declare -i SKIP_UNCHANGED_INCLUDES=1
 declare -i DOWNLOAD_CHANGED_ONLY=0
 declare -i DRY_RUN=0
 declare -i FORCE=0
@@ -244,12 +254,15 @@ usage() {
 	exit "$ERROR_USAGE"
 }
 
+# Stores the paths of all initialised submodules, one per line.
 cache_git_submodules() {
-	GIT_SUBMODULES="$(git submodule status -- "$SYNCROOT" 2>/dev/null | grep -v '^-' | awk '{print $2}')"
+	# Format: status character, commit id, space, path, optional " (description)"
+	GIT_SUBMODULES="$(git submodule status -- "$SYNCROOT" 2>/dev/null | sed -e '/^-/d' -e 's/^.[0-9a-f]* //' -e 's/ ([^()]*)$//')"
 }
 
 is_submodule() {
-	echo "${GIT_SUBMODULES[@]}" | grep -Fxq -- "$1"
+	# Called for every file, so do not start a process
+	[[ $'\n'"$GIT_SUBMODULES"$'\n' == *$'\n'"$1"$'\n'* ]]
 }
 
 boolean() {
@@ -269,7 +282,7 @@ boolean() {
 ask_for_passwd() {
 	echo -n "Password: "
 	stty -echo > /dev/null 2>&1
-	read REMOTE_PASSWD
+	IFS= read -r REMOTE_PASSWD
 	stty echo > /dev/null 2>&1
 	echo ""
 }
@@ -311,19 +324,6 @@ get_keychain_password () {
 #
 check_exit_status() {
 	check_exit_status_not_equals $? 0 "$1" "$2"
-}
-
-# Checks if exit status equals a given value. If false sends exit command.
-#
-# $1 - status code to check
-# $2 - code to test against
-# $3 - error message
-# $4 - error code to produce
-#
-check_exit_status_equals() {
-	if [ $1 -eq $2 ]; then
-		print_error_and_die "$3, exiting..." "$4"
-	fi
 }
 
 # Checks if exit status not equals a given value
@@ -393,28 +393,12 @@ set_deployed_sha1_file() {
 write_log() {
 	if [ $VERBOSE -eq 1 ]; then
 		echo "$(date): $1"
-	else
+	elif [ $CACHE_LOG -eq 1 ]; then
 		if [ -n "$LOG_CACHE" ]; then
 			LOG_CACHE="$LOG_CACHE\n$(date): $1"
 		else
 			LOG_CACHE="$(date): $1"
 		fi
-	fi
-}
-
-write_error_log() {
-	write_log "$1"
-	if [ -n "$ERROR_LOG" ]; then
-		ERROR_LOG="$ERROR_LOG\n: $1"
-	else
-		ERROR_LOG="$1"
-	fi
-}
-
-print_error_log() {
-	if [ -n "$ERROR_LOG" ]; then
-		echo "Error log:"
-		echo "$ERROR_LOG"
 	fi
 }
 
@@ -425,8 +409,14 @@ print_error_and_die() {
 	else
 		write_log "fatal: $1"
 	fi
+	abort "$2"
+}
+
+# Restores the branch of the user and exits.
+abort() {
+	unset_branch
 	cleanup
-	exit "$2"
+	exit "$1"
 }
 
 # Simple info printer
@@ -464,6 +454,23 @@ set_default_curl_options() {
 	fi
 }
 
+# Prints the URL of a file below the remote path.
+remote_url() {
+	printf '%s\n' "$REMOTE_BASE_URL/${REMOTE_PATH// /%20}$1"
+}
+
+# Runs curl with CURL_ARGS. The URL contains the password. It is passed in a
+# private file, because everybody can read the arguments of a process.
+#
+# $1 - URL
+# $2... - additional arguments
+run_curl() {
+	local url="$1"
+	shift
+	printf 'url = "%s"\n' "$(curl_config_escape "$url")" > "$TMP_CURL_URL_FILE"
+	curl "${CURL_ARGS[@]}" "$@" -K "$TMP_CURL_URL_FILE"
+}
+
 upload_file() {
 	local SRC_FILE="$1"
 	local DEST_FILE="$2"
@@ -474,17 +481,126 @@ upload_file() {
 	set_default_curl_options
 	CURL_ARGS+=(-T "$SRC_FILE")
 	CURL_ARGS+=(--ftp-create-dirs)
-	CURL_ARGS+=("$REMOTE_BASE_URL/${REMOTE_PATH}${DEST_FILE}")
-	curl "${CURL_ARGS[@]}"
+	run_curl "$(remote_url "$DEST_FILE")"
 }
 
 upload_file_buffered() {
 	local SRC_FILE="$1"
 	local DEST_FILE="${SRC_FILE#$SYNCROOT}"
-	local ENC_DEST_FILE="${DEST_FILE//#/%23}"
-	local ENC_DEST_FILE="${ENC_DEST_FILE// /%20}"
-	echo "-T \"./$SRC_FILE\"
-url = \"$REMOTE_BASE_URL/${REMOTE_PATH}${ENC_DEST_FILE}\"" >> "$TMP_CURL_UPLOAD_FILE"
+	local ENC_DEST_FILE="${DEST_FILE//%/%25}"
+	ENC_DEST_FILE="${ENC_DEST_FILE//#/%23}"
+	ENC_DEST_FILE="${ENC_DEST_FILE// /%20}"
+	ENC_DEST_FILE="${ENC_DEST_FILE//\?/%3F}"
+	ENC_DEST_FILE="${ENC_DEST_FILE//\"/%22}"
+	ENC_DEST_FILE="${ENC_DEST_FILE//\\/%5C}"
+	UPLOAD_FILES+=("$SRC_FILE")
+	# Same as curl_config_escape and remote_url, but without a subshell per file
+	SRC_FILE="${SRC_FILE//\\/\\\\}"
+	printf '%s\n' "-T \"./${SRC_FILE//\"/\\\"}\"
+url = \"$REMOTE_BASE_URL/${REMOTE_PATH// /%20}$ENC_DEST_FILE\"" >> "$TMP_CURL_UPLOAD_FILE"
+}
+
+# The progress line is only for people: not for -v, -n, files and pipes.
+# It needs Bash 4, GNU stat and curl 7.75. Without them the upload stays quiet.
+shows_upload_progress() {
+	[ $VERBOSE -eq 0 ] && [ -t 1 ] && [ -t 2 ] || return 1
+	[ "${BASH_VERSINFO[0]}" -ge 4 ] && stat -c %s . > /dev/null 2>&1 || return 1
+	local version="$(curl --version | sed -n '1s/^curl \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')"
+	[ "${version% *}" -gt 7 ] || [ "${version#* }" -ge 75 ]
+}
+
+# Reads the output of curl and keeps one progress line up to date on stderr.
+#
+# A line "git-ftp-progress <exit code> <index>" reports a finished transfer.
+# Every other line is an error message of curl and is printed above the bar.
+show_upload_progress() {
+	local -a sizes
+	local -i total_files=${#UPLOAD_FILES[@]} total_bytes=0 done_files=0 done_bytes=0
+	local -i width=80 width_checked=-1
+	local name="" line size code index
+
+	mapfile -t sizes < <(printf '%s\0' "${UPLOAD_FILES[@]}" | xargs -0 stat -L -c %s -- 2> /dev/null)
+	# A missing file would shift the sizes. Count files instead of bytes then.
+	[ ${#sizes[@]} -eq $total_files ] || sizes=()
+	for size in "${sizes[@]}"; do
+		total_bytes+=$size
+	done
+
+	draw_upload_progress
+	while IFS= read -r line; do
+		if [[ $line =~ ^git-ftp-progress\ ([0-9]+)\ ([0-9]+)$ ]]; then
+			code=${BASH_REMATCH[1]}
+			index=${BASH_REMATCH[2]}
+			[ "$code" -eq 0 ] || continue
+			done_files+=1
+			done_bytes+=${sizes[index]:-0}
+			name="${UPLOAD_FILES[index]}"
+		else
+			# The URL of the display version contains no password
+			printf '\r\033[K%s\n' "${line//"$REMOTE_BASE_URL"/$REMOTE_BASE_URL_DISPLAY}" >&2
+		fi
+		draw_upload_progress
+	done
+	printf '\n' >&2
+}
+
+# Draws the progress line with the variables of show_upload_progress.
+draw_upload_progress() {
+	# Follow a resized window, but do not start a process for every file
+	if [ $width_checked -ne $SECONDS ]; then
+		width_checked=$SECONDS
+		width="$(stty size <&2 2> /dev/null | cut -d ' ' -f 2)"
+		[ $width -gt 0 ] || width=80
+	fi
+	# Some terminals wrap when the last column is used
+	local -i limit=$((width - 1)) percent=0 bar=26 filled
+
+	if [ $total_bytes -gt 0 ]; then
+		percent=$((done_bytes * 100 / total_bytes))
+	elif [ $total_files -gt 0 ]; then
+		percent=$((done_files * 100 / total_files))
+	fi
+	# Tenths of a megabyte, rounded
+	local -i done_mb=$(((done_bytes + 50000) / 100000)) total_mb=$(((total_bytes + 50000) / 100000))
+	local text
+	printf -v text '%3d%%  %d/%d  %d.%d/%d.%d MB' $percent $done_files $total_files \
+		$((done_mb / 10)) $((done_mb % 10)) $((total_mb / 10)) $((total_mb % 10))
+
+	# In a narrow window, shorten the bar to keep about 15 columns for the name
+	[ $((limit - ${#text} - 19)) -ge $bar ] || bar=$((limit - ${#text} - 19))
+	if [ $bar -ge 5 ]; then
+		filled=$((bar * percent / 100))
+		local full empty
+		printf -v full '%*s' $filled ''
+		printf -v empty '%*s' $((bar - filled)) ''
+		text="[${full// /#}${empty// /-}] $text"
+	fi
+	text="${text:0:limit}"
+
+	shorten_file_name "$name" $((limit - ${#text} - 2))
+	printf '\r\033[K%s' "$text${SHORT_NAME:+  $SHORT_NAME}" >&2
+}
+
+# Sets SHORT_NAME to the end of a file name that fits into some columns.
+#
+# $1 - file name
+# $2 - number of columns
+shorten_file_name() {
+	local name="${1//[[:cntrl:]]/?}"
+	local -i columns=$2 used=0 code pos tail=${#name}
+	for ((pos = ${#name} - 1; pos >= 0; pos--)); do
+		# Count from U+1100 on as two columns, because many of them are that wide
+		printf -v code '%d' "'${name:pos:1}"
+		used+=$((code >= 0x1100 ? 2 : 1))
+		if [ $used -gt $columns ]; then
+			SHORT_NAME=""
+			[ $columns -lt 6 ] || SHORT_NAME="...${name:tail}"
+			return
+		fi
+		# The part that still fits after three dots
+		[ $used -gt $((columns - 3)) ] || tail=$pos
+	done
+	SHORT_NAME="$name"
 }
 
 fire_upload_buffer() {
@@ -494,20 +610,49 @@ fire_upload_buffer() {
 	print_info "Uploading ..."
 	set_default_curl_options
 	CURL_ARGS+=(--ftp-create-dirs)
+	# Without this, curl returns only the result of the last file
+	CURL_ARGS+=(--fail-early)
 	CURL_ARGS+=(-K "$TMP_CURL_UPLOAD_FILE")
-	curl "${CURL_ARGS[@]}"
+	if shows_upload_progress; then
+		# No bar from curl, but its errors. stderr is not buffered in a pipe.
+		CURL_ARGS+=(-sS --write-out '%{stderr}git-ftp-progress %{exitcode} %{urlnum}\n')
+		curl "${CURL_ARGS[@]}" 2>&1 | show_upload_progress
+		# Pass on the result of curl, not of the loop
+		(exit "${PIPESTATUS[0]}")
+	else
+		curl "${CURL_ARGS[@]}"
+	fi
 	check_exit_status "Could not upload files." "$ERROR_UPLOAD"
+}
+
+# Prints the curl quote command that deletes a file below the remote path.
+# The asterisk makes curl continue if the command fails.
+remote_delete_command() {
+	local path="${REMOTE_PATH}$1"
+	if [ "$REMOTE_PROTOCOL" = "sftp" ]; then
+		# SFTP uses absolute paths and curl splits unquoted ones at spaces
+		path="${path//\\/\\\\}"
+		path="${path//\"/\\\"}"
+		printf '%s\n' "*rm \"/$path\""
+	else
+		printf '%s\n' "-*DELE $path"
+	fi
+}
+
+# Escapes a value for a quoted string in a curl config file.
+curl_config_escape() {
+	local value="${1//\\/\\\\}"
+	printf '%s\n' "${value//\"/\\\"}"
 }
 
 delete_file() {
 	local FILENAME="$1"
 	set_default_curl_options
-	CURL_ARGS+=(-Q "${REMOTE_DELETE_CMD}${REMOTE_PATH}${FILENAME}")
-	CURL_ARGS+=("$REMOTE_BASE_URL")
+	CURL_ARGS+=(-Q "$(remote_delete_command "$FILENAME")")
 	if [ "${REMOTE_CMD_OPTIONS[0]}" = "-v" ]; then
-		curl "${CURL_ARGS[@]}"
+		run_curl "$REMOTE_BASE_URL"
 	else
-		curl "${CURL_ARGS[@]}" > /dev/null 2>&1
+		run_curl "$REMOTE_BASE_URL" > /dev/null 2>&1
 	fi
 	if [ $? -ne 0 ]; then
 		write_log "WARNING: Could not delete ${REMOTE_PATH}${FILENAME}, continuing..."
@@ -515,7 +660,7 @@ delete_file() {
 }
 
 delete_file_buffered() {
-	echo "-Q \"${REMOTE_DELETE_CMD}${REMOTE_PATH}${1}\"" >> "$TMP_CURL_DELETE_FILE"
+	echo "-Q \"$(curl_config_escape "$(remote_delete_command "$1")")\"" >> "$TMP_CURL_DELETE_FILE"
 }
 
 fire_delete_buffer() {
@@ -534,13 +679,13 @@ fire_delete_buffer() {
 	if [ $? -ne 0 ]; then
 		write_log "WARNING: Some files and/or directories could not be deleted."
 	fi
+	rm -f "$TMP_CURL_DELETE_FILE"
 }
 
 get_file_content() {
 	local SRC_FILE="$1"
 	set_default_curl_options
-	CURL_ARGS+=("$REMOTE_BASE_URL/${REMOTE_PATH}${SRC_FILE}")
-	curl "${CURL_ARGS[@]}"
+	run_curl "$(remote_url "$SRC_FILE")"
 }
 
 set_local_sha1() {
@@ -569,7 +714,7 @@ pre_push_hook() {
 		local scope="${SCOPE:-$REMOTE_HOST}"
 		local url="$REMOTE_BASE_URL_DISPLAY/$REMOTE_PATH"
 		write_log "Trigger pre-ftp-push hook with: $scope, $url, $LOCAL_SHA1, $DEPLOYED_SHA1"
-		print_status | $hook "$scope" "$url" "$LOCAL_SHA1" "$DEPLOYED_SHA1" || exit "$ERROR_HOOK"
+		print_status | $hook "$scope" "$url" "$LOCAL_SHA1" "$DEPLOYED_SHA1" || abort "$ERROR_HOOK"
 	fi
 }
 
@@ -580,11 +725,11 @@ post_push_hook() {
 	fi
 	local hook="$hooks_dir/post-ftp-push"
 
-	if [ "$EXECUTE_POST_HOOKS" -eq 1 -a -e "$hook" ]; then
+	if [ "$EXECUTE_POST_HOOKS" -eq 1 -a "$DRY_RUN" -ne 1 -a -e "$hook" ]; then
 		local scope="${SCOPE:-$REMOTE_HOST}"
 		local url="$REMOTE_BASE_URL_DISPLAY/$REMOTE_PATH"
 		write_log "Trigger post-ftp-push hook with: $scope, $url, $LOCAL_SHA1, $PREV_DEPLOYED_SHA1"
-		$hook "$scope" "$url" "$LOCAL_SHA1" "$PREV_DEPLOYED_SHA1" || [ "$ENABLE_POST_HOOK_ERRORS" -eq 0 ] || exit "$ERROR_HOOK"
+		$hook "$scope" "$url" "$LOCAL_SHA1" "$PREV_DEPLOYED_SHA1" || [ "$ENABLE_POST_HOOK_ERRORS" -eq 0 ] || abort "$ERROR_HOOK"
 	fi
 }
 
@@ -601,11 +746,12 @@ remote_lock() {
 	[ $ENABLE_REMOTE_LCK -ne 1 ] && return
 	[ $FORCE -ne 1 ] && check_remote_lock
 
-	local LCK_MESSAGE="${USER}@$(hostname --fqdn) on $(date --utc --rfc-2822)"
+	# Only options that macOS knows, too
+	local LCK_MESSAGE="${USER}@$(hostname -f 2> /dev/null || hostname) on $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
 	write_log "Remote locking $LCK_MESSAGE."
 	if [ $DRY_RUN -ne 1 ]; then
-		echo "${LOCAL_SHA1}\n${LCK_MESSAGE}" | upload_file - "$REMOTE_LCK_FILE"
+		printf '%s\n%s\n' "$LOCAL_SHA1" "$LCK_MESSAGE" | upload_file - "$REMOTE_LCK_FILE"
 		check_exit_status "Could not upload remote lock file." "$ERROR_UPLOAD"
 	fi
 }
@@ -671,6 +817,17 @@ set_deployed_sha1_failable() {
 	# Get the last commit (SHA) we deployed if not ignored or not found
 	write_log "Retrieving last commit from $REMOTE_BASE_URL_DISPLAY/$REMOTE_PATH."
 	DEPLOYED_SHA1="$(get_file_content "$DEPLOYED_SHA1_FILE")"
+	local EXIT_CODE=$?
+	check_deployed_sha1_is_no_option
+	return $EXIT_CODE
+}
+
+# The value comes from the server. Git must not read it as an option like
+# --output, which would overwrite a local file.
+check_deployed_sha1_is_no_option() {
+	case "$DEPLOYED_SHA1" in
+		-*) print_error_and_die "The file $DEPLOYED_SHA1_FILE on the server does not contain a commit id. Exiting..." "$ERROR_DOWNLOAD" ;;
+	esac
 }
 
 set_deployed_sha1() {
@@ -693,7 +850,6 @@ set_deployed_sha1_for_push() {
 }
 
 set_changed_files() {
-	set_tmp
 	# Get raw list of files
 	if [ $IGNORE_DEPLOYED -ne 0 ]; then
 		write_log "Taking all files.";
@@ -713,10 +869,11 @@ set_changed_files() {
 list_all_files() {
 	git ls-files -z -- "${SYNCROOT:-.}" > "$TMP_GITFTP_UPLOAD"
 	touch "$TMP_GITFTP_DELETE"
+	SKIP_UNCHANGED_INCLUDES=0
 }
 
 list_changed_files() {
-	git diff --name-only --no-renames --diff-filter=AM -z "$DEPLOYED_SHA1" -- "$SYNCROOT" 2>/dev/null > "$TMP_GITFTP_UPLOAD"
+	git diff --name-only --no-renames --diff-filter=AMT -z "$DEPLOYED_SHA1" -- "$SYNCROOT" 2>/dev/null > "$TMP_GITFTP_UPLOAD"
 	git diff --name-only --no-renames --diff-filter=D  -z "$DEPLOYED_SHA1" -- "$SYNCROOT" 2>/dev/null > "$TMP_GITFTP_DELETE"
 	local git_diff_status=$?
 	if [ "$git_diff_status" -ne 0 ]; then
@@ -730,9 +887,8 @@ list_changed_files() {
 		read ANSWER_STATE
 		if [ "$ANSWER_STATE" != "y" ] && [ "$ANSWER_STATE" != "Y" ]; then
 			print_info "Aborting..."
-			cleanup
-			test "$ANSWER_STATE" == "" && exit "$ERROR_USAGE"
-			exit 0
+			test "$ANSWER_STATE" == "" && abort "$ERROR_USAGE"
+			abort 0
 		fi
 		write_log "Taking all files.";
 		list_all_files
@@ -751,7 +907,7 @@ add_include_files() {
 	local tmp_include_sources="$TMP_DIR/include_sources_tmp"
 	grep -v '^#.*$\|^\s*$' '.git-ftp-include' | tr -d '\r' > "$TMP_GITFTP_INCLUDE"
 	grep '^!' "$TMP_GITFTP_INCLUDE" | sed 's/^!//' | while read TARGET; do
-		add_include_file "$TARGET"
+		add_include_file "$TARGET" "$TMP_GITFTP_UPLOAD"
 	done
 	local AGAINST="${DEPLOYED_SHA1:-"$(git hash-object -t tree /dev/null)"}"
 	grep ':' "$TMP_GITFTP_INCLUDE" | while read LINE; do
@@ -763,22 +919,25 @@ add_include_files() {
 			SOURCE="$SYNCROOT/$SOURCE"
 		fi
 		if ! git diff --quiet "$AGAINST" -- "$SOURCE"; then
-			add_include_file "$TARGET"
+			add_include_file "$TARGET" "$TMP_INCLUDE_PATHS"
 		fi
 	done
+	add_changed_include_files
 	rm -f "$tmp_include_sources"
 	rm -f "$TMP_GITFTP_INCLUDE"
 }
 
+# $1 - file or directory
+# $2 - list to add the files to
 add_include_file() {
 	local TARGET="${1}"
 	if [ -e "$TARGET" ]; then
 		if [ -d "$TARGET" ]; then
 			write_log "Including all files in $TARGET for upload."
-			find "$TARGET" -type f -print0 >> "$TMP_GITFTP_UPLOAD"
+			find "$TARGET" -type f -print0 >> "$2"
 		elif [ -f "$TARGET" ]; then
 			write_log "Including $TARGET for upload."
-			printf '%s\0' "$TARGET" >> "$TMP_GITFTP_UPLOAD"
+			printf '%s\0' "$TARGET" >> "$2"
 		fi
 	else
 		if echo "$TARGET" | grep -v '/$'; then
@@ -788,6 +947,83 @@ add_include_file() {
 			write_log "Deletion of directory $TARGET is not supported."
 		fi
 	fi
+}
+
+# Git does not know which untracked files changed. $INCLUDE_LOG_FILE stores what
+# was uploaded, one line per file: <id of the remote> <commit> <hash><tab><path>
+# The lines are only used while the server still has the same commit.
+include_log_remote() {
+	# Only a hash, because the URL and the user name are private
+	printf '%s\n' "$REMOTE_PROTOCOL://$REMOTE_USER@$REMOTE_HOST/$REMOTE_PATH" "$SYNCROOT" | git hash-object --stdin
+}
+
+# Adds the files of $TMP_INCLUDE_PATHS that are new or differ from the log.
+add_changed_include_files() {
+	local file prefix="$(include_log_remote) $DEPLOYED_SHA1 "
+	touch "$TMP_INCLUDE_PATHS" "$TMP_INCLUDE_KNOWN"
+	if [ -f "$INCLUDE_LOG_FILE" ]; then
+		PREFIX="$prefix" awk 'index($0, ENVIRON["PREFIX"]) == 1 { print substr($0, length(ENVIRON["PREFIX"]) + 1) }' \
+			"$INCLUDE_LOG_FILE" | LC_ALL=C sort -u > "$TMP_INCLUDE_KNOWN"
+	fi
+
+	while IFS= read -r -d '' file; do
+		case "$file" in
+			# git hash-object cannot read these names from a list
+			*$'\n'*|\"*) printf '%s\0' "$file" >> "$TMP_GITFTP_UPLOAD" ;;
+			*) printf '%s\n' "$file" ;;
+		esac
+	done < "$TMP_INCLUDE_PATHS" > "$TMP_INCLUDE_PATHS.names"
+
+	if ! git hash-object --no-filters --stdin-paths < "$TMP_INCLUDE_PATHS.names" > "$TMP_INCLUDE_PATHS.hashes"; then
+		write_log "Could not read all included files, taking all of them."
+		tr '\n' '\0' < "$TMP_INCLUDE_PATHS.names" >> "$TMP_GITFTP_UPLOAD"
+		: > "$TMP_INCLUDE_LOCAL"
+		return
+	fi
+	paste "$TMP_INCLUDE_PATHS.hashes" "$TMP_INCLUDE_PATHS.names" | LC_ALL=C sort -u > "$TMP_INCLUDE_LOCAL"
+
+	if [ $SKIP_UNCHANGED_INCLUDES -eq 1 ]; then
+		LC_ALL=C comm -23 "$TMP_INCLUDE_LOCAL" "$TMP_INCLUDE_KNOWN"
+	else
+		cat "$TMP_INCLUDE_LOCAL"
+	fi > "$TMP_INCLUDE_LOCAL.changed"
+	cut -f 2- "$TMP_INCLUDE_LOCAL.changed" | tr '\n' '\0' >> "$TMP_GITFTP_UPLOAD"
+	local -i skipped=$(($(wc -l < "$TMP_INCLUDE_LOCAL") - $(wc -l < "$TMP_INCLUDE_LOCAL.changed")))
+	[ $skipped -eq 0 ] || print_info "Skipping $skipped unchanged included file$([ $skipped -ne 1 ] && echo 's')."
+}
+
+# Call this before the upload. It removes the files from the log that are about
+# to change on the server, so that they are uploaded again after a failure.
+start_include_log() {
+	[ -f "$TMP_INCLUDE_LOCAL" ] || return
+	cat "$TMP_GITFTP_UPLOAD" "$TMP_GITFTP_DELETE" | tr '\0' '\n' > "$TMP_INCLUDE_PATHS.synced"
+	awk 'FILENAME == ARGV[1] { synced[$0]; next } !(substr($0, index($0, "\t") + 1) in synced)' \
+		"$TMP_INCLUDE_PATHS.synced" "$TMP_INCLUDE_KNOWN" > "$TMP_INCLUDE_KNOWN.kept"
+	awk 'FILENAME == ARGV[1] { synced[$0]; next } substr($0, index($0, "\t") + 1) in synced' \
+		"$TMP_INCLUDE_PATHS.synced" "$TMP_INCLUDE_LOCAL" > "$TMP_INCLUDE_LOCAL.uploaded"
+	write_include_log "$DEPLOYED_SHA1" "$TMP_INCLUDE_KNOWN.kept"
+}
+
+# Call this when the server has the new commit id.
+finish_include_log() {
+	[ -f "$TMP_INCLUDE_LOCAL" ] || return
+	write_include_log "$LOCAL_SHA1" "$TMP_INCLUDE_KNOWN.kept" "$TMP_INCLUDE_LOCAL.uploaded"
+}
+
+# Replaces the lines of this remote in the log.
+#
+# $1 - commit on the server
+# $2... - files with lines of <hash><tab><path>
+write_include_log() {
+	[ $DRY_RUN -ne 1 ] || return
+	local remote="$(include_log_remote)" commit="$1"
+	shift
+	{
+		[ ! -f "$INCLUDE_LOG_FILE" ] || REMOTE="$remote" awk '$1 != ENVIRON["REMOTE"]' "$INCLUDE_LOG_FILE"
+		cat "$@" | PREFIX="$remote $commit " awk '{ print ENVIRON["PREFIX"] $0 }'
+	} > "$TMP_DIR/include_log"
+	[ -s "$TMP_DIR/include_log" ] || [ -f "$INCLUDE_LOG_FILE" ] || return
+	cat "$TMP_DIR/include_log" > "$INCLUDE_LOG_FILE" || print_info "Could not write $INCLUDE_LOG_FILE."
 }
 
 filter_ignore_files() {
@@ -806,12 +1042,15 @@ filter_file() {
 
 # Original implementation http://stackoverflow.com/a/27718468/3377535
 glob_filter() {
-	local patterns="$1"
+	local patterns=()
+	while IFS= read -r pattern; do
+		patterns+=("$pattern")
+	done < "$1"
 	while IFS= read -r -d '' filename; do
 		local hasmatch=0
-		while IFS= read -r pattern; do
+		for pattern in "${patterns[@]}"; do
 			case $filename in ($pattern) hasmatch=1; break ;; esac
-		done < "$patterns"
+		done
 		test $hasmatch = 1 || printf '%s\0' "$filename"
 	done
 }
@@ -829,6 +1068,9 @@ handle_file_sync() {
 	TOTAL_ITEMS=$((TOTAL_ITEMS+0)) # trims whitespaces produced by wc
 	print_info "$TOTAL_ITEMS file$([ $TOTAL_ITEMS -ne 1 ] && echo 's') to sync:"
 
+	split_deletions
+	sync_deletions "$TMP_GITFTP_DELETE.first"
+
 	while IFS= read -r -d '' FILE_NAME; do
 		(( DONE_ITEMS++ ))
 		print_info "[$DONE_ITEMS of $TOTAL_ITEMS] Buffered for upload '$FILE_NAME'."
@@ -840,6 +1082,36 @@ handle_file_sync() {
 	done < "$TMP_GITFTP_UPLOAD"
 	fire_upload_buffer
 
+	sync_deletions "$TMP_GITFTP_DELETE.last"
+}
+
+# A file that became a folder must be deleted before the upload can create the
+# folder. Everything else is deleted after the upload, so that a failed upload
+# removes as little as possible.
+split_deletions() {
+	local file replaced
+	# The deleted paths that are a parent folder of an uploaded file
+	tr '\0' '\n' < "$TMP_GITFTP_UPLOAD" > "$TMP_DIR/upload_lines"
+	replaced=$'\n'"$(tr '\0' '\n' < "$TMP_GITFTP_DELETE" | awk '
+		FILENAME == ARGV[1] {
+			count = split($0, part, "/")
+			folder = part[1]
+			for (i = 2; i <= count; i++) { folders[folder]; folder = folder "/" part[i] }
+			next
+		}
+		$0 in folders' "$TMP_DIR/upload_lines" -)"$'\n'
+
+	: > "$TMP_GITFTP_DELETE.first"
+	while IFS= read -r -d '' file; do
+		case "$replaced" in
+			*$'\n'"$file"$'\n'*) printf '%s\0' "$file" >> "$TMP_GITFTP_DELETE.first" ;;
+			*) printf '%s\0' "$file" ;;
+		esac
+	done < "$TMP_GITFTP_DELETE" > "$TMP_GITFTP_DELETE.last"
+}
+
+# Deletes the files of a list. Counts with the variables of handle_file_sync.
+sync_deletions() {
 	while IFS= read -r -d '' FILE_NAME; do
 		(( DONE_ITEMS++ ))
 		print_info "[$DONE_ITEMS of $TOTAL_ITEMS] Buffered for delete '$FILE_NAME'."
@@ -847,25 +1119,21 @@ handle_file_sync() {
 			local file="${FILE_NAME#$SYNCROOT}"
 			delete_file_buffered "$file"
 		fi
-	done < "$TMP_GITFTP_DELETE"
+	done < "$1"
 	fire_delete_buffer
 }
 
 handle_submodule_sync() {
 	print_info "Handling submodule sync for $1."
 	set_submodule_args
-	(
-		cd "${SYNCROOT}$1" && "$0" "$ACTION" "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}$1"
-	)
+	run_in_submodule "$1" "$ACTION"
 
 	local EXIT_CODE=$?
 
 	# Pushing failed. Submodule may not be initialized
 	if [ "$EXIT_CODE" -eq "$ERROR_DOWNLOAD" ] && [ "$ACTION" == "push" ]; then
 		print_info "Could not push $1, trying to init..."
-		(
-			cd "${SYNCROOT}$1" && "$0" init "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}$1"
-		)
+		run_in_submodule "$1" init
 		check_exit_status "Failed to sync submodules." "$ERROR_UPLOAD"
 	elif [ $EXIT_CODE -ne 0 ]; then
 		print_error_and_die "Failed to sync submodules." "$ERROR_UPLOAD"
@@ -877,16 +1145,28 @@ submodule_catchup() {
 	set_submodule_args
 	url="$(git config git-ftp.url)"
 	print_info "Submodules are $GIT_SUBMODULES"
-	for submodule in "${GIT_SUBMODULES[@]}"
+	while IFS= read -r submodule
 	do
 		print_info "Catching up submodule $submodule."
-		cd "${SYNCROOT}$submodule" && "$0" "$ACTION" "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}$submodule"
-	done
+		run_in_submodule "${submodule#"$SYNCROOT"}" "$ACTION"
+		check_exit_status "Failed to sync submodules." "$ERROR_UPLOAD"
+	done <<< "$GIT_SUBMODULES"
+}
+
+# Starts git-ftp in a submodule. The password is passed in the environment,
+# because everybody can read the arguments of a process.
+#
+# $1 - path of the submodule below the syncroot
+# $2 - action
+run_in_submodule() {
+	(
+		cd "${SYNCROOT}$1" && GIT_FTP_SUBMODULE_PASSWD="$REMOTE_PASSWD" \
+			"$0" "$2" "${args[@]}" "$REMOTE_PROTOCOL://$REMOTE_HOST/${REMOTE_PATH}$1"
+	) < /dev/null
 }
 
 set_submodule_args() {
 	args=(--user "$REMOTE_USER")
-	[ -n "$REMOTE_PASSWD" ] && args+=(--passwd "$REMOTE_PASSWD")
 	[ -n "$CURL_PRIVATE_KEY" ] && args+=(--key "$CURL_PRIVATE_KEY")
 	[ -n "$CURL_PUBLIC_KEY" ] && args+=(--pubkey "$CURL_PUBLIC_KEY")
 
@@ -928,9 +1208,6 @@ handle_remote_protocol_options() {
 			write_log "Automatically using ssh public key file ${CURL_PRIVATE_KEY}.pub"
 			REMOTE_CMD_OPTIONS+=("--pubkey" "${CURL_PRIVATE_KEY}.pub")
 		fi
-
-		# SFTP uses a different remove command and uses absolute paths
-		REMOTE_DELETE_CMD="rm /"
 	fi
 
 	# Check for using cacert
@@ -942,7 +1219,7 @@ handle_remote_protocol_options() {
 	# Options for curl if using FTPES
 	if [ "$REMOTE_PROTOCOL" = "ftpes" ]; then
 		CURL_PROTOCOL="ftp"
-		REMOTE_CMD_OPTIONS+=("--ssl")
+		REMOTE_CMD_OPTIONS+=("--ssl-reqd")
 	fi
 
 	# Require users' explicit consent for insecure connections
@@ -1045,7 +1322,7 @@ set_remote_password() {
 	[ -z "$PASSWORD_COMMAND" ] && PASSWORD_COMMAND="$(get_config password-command)"
 	[ -z "$REMOTE_PASSWD" ] && [ -n "$PASSWORD_COMMAND" ] && REMOTE_PASSWD=$(bash -c "$PASSWORD_COMMAND")
 
-	KEYCHAIN_USER="$(get_config keychain)"
+	[ -z "$KEYCHAIN_USER" ] && KEYCHAIN_USER="$(get_config keychain)"
 	[ -z "$KEYCHAIN_USER" ] || USE_KEYCHAIN=1
 	[ -z "$REMOTE_PASSWD" ] && [ $USE_KEYCHAIN -eq 1 ] && get_keychain_password "$KEYCHAIN_USER"
 
@@ -1057,7 +1334,7 @@ set_branch() {
 	if [ -n "$BRANCH" ]; then
 		set_current_branch
 		write_log "Checkout on branch $BRANCH"
-		git checkout "$BRANCH" > /dev/null 2>&1 || print_error_and_die "'$BRANCH' is not a valid branch! Exiting..." "ERROR_GIT"
+		git checkout "$BRANCH" > /dev/null 2>&1 || print_error_and_die "'$BRANCH' is not a valid branch! Exiting..." "$ERROR_GIT"
 	fi
 }
 
@@ -1090,11 +1367,18 @@ set_tmp() {
 		TMP_DIR="$(pwd)/.git/git-ftp-tmp"
 		mkdir -p "$TMP_DIR"
 	fi
+	# Some of these files contain the password. Remove them after Ctrl+C, too.
+	trap cleanup EXIT
 	TMP_CURL_UPLOAD_FILE="$TMP_DIR/curl_upload_list"
 	TMP_CURL_DELETE_FILE="$TMP_DIR/curl_delete_list"
+	TMP_CURL_URL_FILE="$TMP_DIR/curl_url"
+	TMP_LFTP_FILE="$TMP_DIR/lftp_commands"
 	TMP_GITFTP_UPLOAD="$TMP_DIR/upload_tmp"
 	TMP_GITFTP_DELETE="$TMP_DIR/delete_tmp"
 	TMP_GITFTP_INCLUDE="$TMP_DIR/include_tmp"
+	TMP_INCLUDE_PATHS="$TMP_DIR/include_paths"
+	TMP_INCLUDE_LOCAL="$TMP_DIR/include_local"
+	TMP_INCLUDE_KNOWN="$TMP_DIR/include_known"
 }
 
 set_remotes() {
@@ -1145,6 +1429,8 @@ set_remotes() {
 
 # Original implementation http://stackoverflow.com/a/10660730/3377535
 urlencode() {
+	# Encode bytes, not characters
+	local LC_ALL=C
 	local string="${1}"
 	local strlen=${#string}
 	local keepset='[-_.~a-zA-Z0-9]'
@@ -1162,11 +1448,13 @@ urlencode() {
 }
 
 set_insecure() {
+	[ $INSECURE -eq 1 ] && return
 	local config="$(get_config insecure)"
 	[ -n "$config" ] && INSECURE="$(boolean $config)"
 }
 
 set_curl_disable_epsv() {
+	[ $CURL_DISABLE_EPSV -eq 1 ] && return
 	local config="$(get_config disable-epsv)"
 	[ -n "$config" ] && CURL_DISABLE_EPSV="$(boolean $config)"
 }
@@ -1215,7 +1503,7 @@ download_remote_updates () {
 	if [ -f '.git-ftp-ignore' ]; then
 		ignore="$(grep -v '^#' .git-ftp-ignore | awk 'NF' | sed 's/^\(.*\)$/--exclude-glob "\1" /' | tr -d '\r\n') "
 	fi
-	ignore+="--exclude=^\.git/ --exclude=^\.git-ftp\.log --exclude=^\.git-ftp-ignore"
+	ignore+="--exclude=^\.git/ --exclude=^\.git-ftp\.log --exclude=^\.git-ftp-ignore --exclude=^\.git-ftp-include\.log"
 
 	handle_lftp_settings
 	
@@ -1225,8 +1513,13 @@ download_remote_updates () {
 	local lftp_exit="wait all && exit"
 	
 	lftp_command="$LFTP_COMMAND_SETTINGS $lftp_cd $lftp_action $lftp_exit"
-	out="$(lftp $LFTP_OPTIONS -e "$lftp_command" -u "${REMOTE_USER},${REMOTE_PASSWD}" "${LFTP_PROTOCOL}://${REMOTE_HOST}/" 2>&1)"
+	# The commands contain the password, so they are passed in a private file
+	local login="$(curl_config_escape "${REMOTE_USER},${REMOTE_PASSWD}")"
+	printf '%s\n' "open -u \"$login\" \"${LFTP_PROTOCOL}://${REMOTE_HOST}/\" && $lftp_command" > "$TMP_LFTP_FILE"
+	out="$(lftp $LFTP_OPTIONS -f "$TMP_LFTP_FILE" 2>&1 < /dev/null)"
+	local EXIT_CODE=$?
 	print_info "$out"
+	return $EXIT_CODE
 }
 
 set_scope() {
@@ -1242,7 +1535,7 @@ set_scope() {
 	# set url
 	local protocol=$(get_protocol_of_url "$URL")
 	local path="${URL##*@}"
-	git config "git-ftp.$SCOPE.url" "${protocol}://${path}"
+	git config "git-ftp.$SCOPE.url" "${protocol:+$protocol://}${path}"
 
 	# strip protocol
 	local credentials=${URL#${protocol}://}
@@ -1280,34 +1573,47 @@ remove_scope() {
 
 set_current_branch() {
 	local current="$( (git symbolic-ref HEAD 2> /dev/null || git rev-parse HEAD 2> /dev/null) | sed "s#^refs/heads/##")"
-	if [ "$?" -ne "0" ]; then
-		set_local_sha1
-		current="$LOCAL_SHA1"
-	fi
 	write_log "currently on branch $current"
 	CURRENT_BRANCH="$current"
 }
 
 fetch_remote() {
-	download_remote_updates
-	[ $DRY_RUN -ne 1 ] || return
+	download_remote_updates || return 1
+	[ $DRY_RUN -ne 1 ] || return 0
 	git add --all
 	git commit -m '[git-ftp] remotely untracked modifications' -m "`git diff HEAD --name-status`" | grep -v '^#'
 	set_local_sha1
 	upload_local_sha1
+	return 0
 }
 
 handle_fetch() {
 	local old_sha1=$DEPLOYED_SHA1
-	git checkout $DEPLOYED_SHA1 2> /dev/null
+	remote_lock
+	if ! git checkout "$DEPLOYED_SHA1" 2> /dev/null; then
+		release_remote_lock
+		print_error_and_die "Could not check out the deployed commit '$DEPLOYED_SHA1'. Fetch it first. Exiting..." "$ERROR_GIT"
+	fi
 	# If .gitignore changes between commits, untracked file can remain.
 	# These files are preserved in a stash record.
-	local stash=$(git stash -u)
-	remote_lock
+	# The message is compared below and must not be translated.
+	local stash
+	if ! stash="$(LC_ALL=C git stash -u)"; then
+		release_remote_lock
+		git checkout "$CURRENT_BRANCH" 2> /dev/null
+		print_error_and_die "Could not stash untracked files. Exiting..." "$ERROR_GIT"
+	fi
 	fetch_remote
+	local FETCH_STATUS=$?
 	release_remote_lock
+	if [ $FETCH_STATUS -ne 0 ]; then
+		# Discard a partial download. The files of the user are in the stash.
+		git reset -q --hard
+		git clean -qfd
+	fi
 	[ "$stash" != 'No local changes to save' ] && git stash pop
 	git checkout "$CURRENT_BRANCH" 2> /dev/null
+	[ $FETCH_STATUS -eq 0 ] || print_error_and_die "Could not download the remote files. Exiting..." "$ERROR_DOWNLOAD"
 	if [ $DRY_RUN -ne 1 ] && [ $old_sha1 != $LOCAL_SHA1 ]; then
 		print_info "From $REMOTE_HOST/$REMOTE_PATH"
 		print_info "   $old_sha1..$LOCAL_SHA1"
@@ -1319,7 +1625,6 @@ handle_fetch() {
 # ------------------------------------------------------------
 action_init() {
 	check_git_version
-	check_is_git_project
 	check_is_dirty_repository
 	set_branch
 	set_remotes
@@ -1330,8 +1635,10 @@ action_init() {
 	set_changed_files
 	pre_push_hook
 	remote_lock
+	start_include_log
 	handle_file_sync
 	upload_local_sha1
+	finish_include_log
 	release_remote_lock
 	post_push_hook
 	unset_branch
@@ -1339,7 +1646,6 @@ action_init() {
 
 action_push() {
 	check_git_version
-	check_is_git_project
 	check_is_dirty_repository
 	set_branch
 	set_remotes
@@ -1349,15 +1655,16 @@ action_push() {
 	set_changed_files
 	pre_push_hook
 	remote_lock
+	start_include_log
 	handle_file_sync
 	upload_local_sha1
+	finish_include_log
 	release_remote_lock
 	post_push_hook
 	unset_branch
 }
 
 action_catchup() {
-	check_is_git_project
 	check_is_dirty_repository
 	set_branch
 	set_remotes
@@ -1373,6 +1680,7 @@ action_show() {
 	check_curl_access
 	DEPLOYED_SHA1="$(get_file_content "$DEPLOYED_SHA1_FILE")"
 	check_exit_status "Could not get uploaded log file" "$ERROR_DOWNLOAD"
+	check_deployed_sha1_is_no_option
 	git show "$DEPLOYED_SHA1"
 }
 
@@ -1381,24 +1689,25 @@ action_log() {
 	check_curl_access
 	DEPLOYED_SHA1="$(get_file_content "$DEPLOYED_SHA1_FILE")"
 	check_exit_status "Could not get uploaded log file" "$ERROR_DOWNLOAD"
+	check_deployed_sha1_is_no_option
 	git log "$DEPLOYED_SHA1"
 }
 
 action_download() {
 	check_lftp_available
-	check_is_git_project
 	check_is_dirty_repository
 	check_for_untracked_files
 	set_remotes
 	check_curl_access
 	remote_lock
 	download_remote_updates
+	local EXIT_CODE=$?
 	release_remote_lock
+	[ $EXIT_CODE -eq 0 ] || print_error_and_die "Could not download the remote files. Exiting..." "$ERROR_DOWNLOAD"
 }
 
 action_pull() {
 	check_lftp_available
-	check_is_git_project
 	check_is_dirty_repository
 	set_current_branch
 	set_remotes
@@ -1414,18 +1723,16 @@ action_snapshot() {
 	set_remotes
 	check_curl_access
 	init_new_repository
-	download_remote_updates
+	download_remote_updates || print_error_and_die "Could not download the remote files. Exiting..." "$ERROR_DOWNLOAD"
 	commit_snapshot
 	action_catchup
 }
 
 action_add_scope() {
-	check_is_git_project
 	set_scope
 }
 
 action_remove_scope() {
-	check_is_git_project
 	remove_scope
 }
 # ------------------------------------------------------------
@@ -1450,13 +1757,12 @@ check_remote_access() {
 	write_log "Check if $REMOTE_BASE_URL_DISPLAY is accessible."
 	set_default_curl_options
 	CURL_ARGS+=(--ftp-create-dirs)
-	CURL_ARGS+=("$REMOTE_BASE_URL/$REMOTE_PATH")
-	curl "${CURL_ARGS[@]}" > /dev/null
+	run_curl "$(remote_url)" > /dev/null
 	
 	local EXIT_CODE=$?
 	if [ "$REMOTE_PROTOCOL" == "sftp" ] && [ $EXIT_CODE -eq 78 ]; then
 		write_log "Create $REMOTE_PATH"
-		curl "${CURL_ARGS[@]}" -Q "MKDIR $REMOTE_PATH" > /dev/null
+		run_curl "$(remote_url)" -Q "MKDIR $REMOTE_PATH" > /dev/null
 		EXIT_CODE=$?
 	fi
 
@@ -1507,7 +1813,7 @@ check_is_dirty_repository() {
 }
 
 check_for_untracked_files() {
-	[ $(git status --porcelain | wc -l) -ne 0 ] && print_error_and_die "Dirty repository: Having untracked files. Exiting..." $ERROR_GIT
+	[ $(git status --porcelain | grep -v -x -F "?? $INCLUDE_LOG_FILE" | wc -l) -ne 0 ] && print_error_and_die "Dirty repository: Having untracked files. Exiting..." $ERROR_GIT
 }
 
 check_lftp_available() {
@@ -1518,12 +1824,39 @@ check_lftp_available() {
 # Main
 # ------------------------------------------------------------
 main() {
+	CACHE_LOG=0
+	# Settings and paths are relative to the root of the repository.
+	# Only a snapshot creates a new one.
+	[ "$ACTION" = "snapshot" ] || check_is_git_project
+	set_tmp
 	set_syncroot
 	cache_git_submodules
 	handle_action
 	cleanup
-	print_error_log
 	exit 0
+}
+
+# Reads the value of an option from "--option=value" or from the next argument.
+# Sets OPTION_VALUE, and OPTION_SHIFT to the number of extra arguments used.
+#
+# $@ - remaining command line, starting with the option
+read_option_value() {
+	local hint=""
+	case "$1" in
+		*=*)
+			OPTION_VALUE="${1#*=}"
+			OPTION_SHIFT=0
+			return
+			;;
+		-p|--passwd)
+			hint=" Maybe the manual will help: https://github.com/git-ftp/git-ftp/blob/master/man/git-ftp.1.md#passwords"
+			;;
+	esac
+	if [ $# -lt 2 ] || [[ $2 == -* ]]; then
+		print_error_and_die "Too few arguments for option $1.$hint" "$ERROR_MISSING_ARGUMENTS"
+	fi
+	OPTION_VALUE="$2"
+	OPTION_SHIFT=1
 }
 
 write_log "git-ftp version $VERSION running on $(uname -a)"
@@ -1591,99 +1924,34 @@ do
 			write_log "Using scope $SCOPE if available"
 			;;
 		-b|--branch*)
-			case "$#,$1" in
-				*,*=*)
-					BRANCH=$(expr 'z$1' : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --branch." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						BRANCH="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --branch." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			BRANCH="$OPTION_VALUE"
 			;;
 		--syncroot*)
-			case "$#,$1" in
-				*,*=*)
-					SYNCROOT="$(expr "z$1" : 'z-[^=]*=\(.*\)')"
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --syncroot." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						SYNCROOT="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --syncroot." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			SYNCROOT="$OPTION_VALUE"
 			write_log "Using syncroot $SYNCROOT if exists."
 			;;
 		-c|--commit*)
-			case "$#,$1" in
-				*,*=*)
-					DEPLOYED_SHA1=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option -c." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						DEPLOYED_SHA1="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option -c." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			DEPLOYED_SHA1="$OPTION_VALUE"
 			write_log "Using commit $DEPLOYED_SHA1 as deployed."
 			;;
 		-p|--passwd*)
-			case "$#,$1" in
-				*,*=*)
-					REMOTE_PASSWD=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option -p." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						REMOTE_PASSWD="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option -p. Maybe the manual will help: https://github.com/git-ftp/git-ftp/blob/master/man/git-ftp.1.md#passwords" "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			REMOTE_PASSWD="$OPTION_VALUE"
 			;;
 		-P|--ask-passwd)
 			ask_for_passwd
 			;;
 		--password-command*)
-			case "$#,$1" in
-				*,*=*)
-					PASSWORD_COMMAND=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --password-command." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						PASSWORD_COMMAND="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --password-command." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			PASSWORD_COMMAND="$OPTION_VALUE"
 			;;
 		-k|--keychain*)
 			USE_KEYCHAIN=1
@@ -1747,58 +2015,19 @@ do
 			write_log "Insecure SSL/TLS connection allowed"
 			;;
 		--cacert*)
-			case "$#,$1" in
-				*,*=*)
-					REMOTE_CACERT=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --cacert" "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						REMOTE_CACERT="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --cacert" "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			REMOTE_CACERT="$OPTION_VALUE"
 			;;
-		--key)
-			case "$#,$1" in
-				*,*=*)
-					CURL_PRIVATE_KEY=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --key." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						CURL_PRIVATE_KEY="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --key." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+		--key|--key=*)
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			CURL_PRIVATE_KEY="$OPTION_VALUE"
 			;;
-		--pubkey)
-			case "$#,$1" in
-				*,*=*)
-					CURL_PUBLIC_KEY=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --pubkey." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						CURL_PUBLIC_KEY="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --pubkey." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+		--pubkey|--pubkey=*)
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			CURL_PUBLIC_KEY="$OPTION_VALUE"
 			;;
 		-A|--active)
 			ACTIVE_MODE=1
@@ -1818,21 +2047,19 @@ do
 				write_log "Disabling EPSV."
 			fi
 			;;
-		--remote-root)
-			REMOTE_ROOT="$2"
-			shift
+		--remote-root|--remote-root=*)
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			REMOTE_ROOT="$OPTION_VALUE"
 			;;
 		--no-verify)
 			EXECUTE_PRE_HOOKS=0
-			shift
 			;;
 		--no-post-hooks)
 			EXECUTE_POST_HOOKS=0
-			shift
 			;;
 		--enable-post-errors)
 			ENABLE_POST_HOOK_ERRORS=1
-			shift
 			;;
 		--auto-init)
 			if [ $AUTO_INIT -eq 0 ]; then
@@ -1841,22 +2068,13 @@ do
 			fi
 			;;
 		-x|--proxy*)
-			case "$#,$1" in
-				*,*=*)
-					CURL_PROXY=$(expr "z$1" : 'z-[^=]*=\(.*\)')
-					;;
-				1,*)
-					print_error_and_die "Too few arguments for option --proxy." "$ERROR_MISSING_ARGUMENTS"
-					;;
-				*)
-					if ! echo "$2" | grep -E -q '^-'; then
-						CURL_PROXY="$2"
-						shift
-					else
-						print_error_and_die "Too few arguments for option --proxy." "$ERROR_MISSING_ARGUMENTS"
-					fi
-					;;
-			esac
+			read_option_value "$@"
+			shift $OPTION_SHIFT
+			CURL_PROXY="$OPTION_VALUE"
+			;;
+		-*)
+			# Without this, a mistyped option is taken as the URL
+			print_error_and_die "Unrecognised option: $1" "$ERROR_MISSING_ARGUMENTS"
 			;;
 		*)
 			# Pass thru anything that may be meant for fetch.

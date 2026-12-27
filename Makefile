@@ -41,9 +41,9 @@ uninstall:
 	rm -f $(EXEC_FILES)
 
 uninstall-man:
-	test -d $(mandir) && rm -rf $(mandir)
+	rm -f $(mandir)/$(MAN_FILE)
 ifneq "$(shell uname -s)" "Darwin"
-	mandb -f $(mandir)/$(MAN_FILE)
+	mandb $(mandir)
 endif
 
 uninstall-all: uninstall uninstall-man

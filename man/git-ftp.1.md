@@ -1,8 +1,8 @@
-% GIT-FTP(1) Git-ftp 1.6.0
+% GIT-FTP(1) Git-ftp 1.8.1
 %
-% 2020-02-03
+% 2026-12-26
 
-This is the manual for version 1.6.0-UNRELEASED.
+This is the manual for version 1.8.1.
 Please consider the [changelog](../CHANGELOG.md) or select your version from
 the _Branch > Tags_ select above to see the manual for another version.
 
@@ -444,9 +444,14 @@ vendor packages when the file composer.lock changes:
 
 	vendor/:composer.lock
 
-But keep in mind that this will upload all files in the vendor folder, even
-those that are on the server already.
-And it will not delete files from that directory if local files are deleted.
+Git-ftp stores the hashes of the uploaded files in `.git-ftp-include.log` in
+your Git working directory and skips the files that did not change since then.
+Add this file to your `.gitignore`. All files are uploaded if the log is
+missing, if the server has a different commit than the log, or with `--all`.
+Files with a leading `!` are never skipped. If the files on the server were
+changed in another way, delete the log before the next push.
+
+Git-ftp will not delete files from that directory if local files are deleted.
 
 # DOWNLOADING FILES (EXPERIMENTAL)
 

@@ -1,7 +1,15 @@
 Testing Environment
 ===================
 
-The tests require access to an FTP server. You can start one locally.
+The easiest way needs only Python 3. It starts a private FTP server, runs the tests and stops the server:
+
+```sh
+./run-local.sh                 # all tests
+./run-local.sh test_pull       # only the named tests
+TEST_TIMEOUT=10 ./run-local.sh # stop each test after 10 seconds, default 60
+```
+
+You can also use another FTP server.
 Two binaries for linux and osx are in this directory. The linux binary was compiled on a Debian 7 Wheezy system with:
 
 ```sh
